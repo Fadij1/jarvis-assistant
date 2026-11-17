@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# Environment & Credentials
+.env
+*.env.local
+backend/credentials/*.json
+!backend/credentials/.gitkeep
+
+# Node / Next.js
+hud-frontend/node_modules/
+hud-frontend/.next/
+hud-frontend/out/
+npm-debug.log*
+
+# Rust / Tauri
+hud-frontend/src-tauri/target/
+hud-frontend/src-tauri/gen/
+
+# Services (external clones / SQLite stores)
+services/whatsapp-mcp/whatsapp-bridge/store/
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs & OS / Tooling
+*.log
+.DS_Store
+Thumbs.db
+.sf/

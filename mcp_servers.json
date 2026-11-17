@@ -1,0 +1,36 @@
+{
+  "mcpServers": {
+    "desktop-filesystem": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "C:/Users/fadij/Desktop/JarvisWorkspace",
+        "C:/Users/fadij/Desktop/Projects",
+        "C:/Users/fadij/Documents/JarvisNotes"
+      ],
+      "env": {}
+    },
+    "whatsapp": {
+      "command": "C:/Users/fadij/Desktop/jarvis-assistant/.venv/Scripts/python.exe",
+      "args": [
+        "C:/Users/fadij/Desktop/jarvis-assistant/services/whatsapp-mcp/whatsapp-mcp-server/main.py"
+      ],
+      "env": {}
+    },
+    "google-workspace": {
+      "command": "C:/Users/fadij/Desktop/jarvis-assistant/.venv/Scripts/python.exe",
+      "args": [
+        "C:/Users/fadij/Desktop/jarvis-assistant/backend/mcp_client/custom_servers/workspace_mcp.py"
+      ],
+      "env": {}
+    },
+    "antigravity-ide": {
+      "command": "C:/Users/fadij/Desktop/jarvis-assistant/.venv/Scripts/python.exe",
+      "args": [
+        "C:/Users/fadij/Desktop/jarvis-assistant/backend/mcp_client/custom_servers/antigravity_mcp.py"
+      ],
+      "env": {}
+    }
+  }
+}

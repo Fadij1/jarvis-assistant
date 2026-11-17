@@ -1,0 +1,3 @@
+# Optional sidecar services (e.g., n8n workflow automation, Redis state cache)
+# TODO: Define optional sidecar service containers when needed.
+services: {}

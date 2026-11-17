@@ -1,0 +1,8 @@
+[project]
+name = "jarvis-backend"
+version = "0.1.0"
+description = "JARVIS Personal AI Assistant FastAPI orchestrator, audio pipeline, hybrid LLM router, and MCP client pool."
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

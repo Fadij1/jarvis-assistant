@@ -1,0 +1,995 @@
+================================================================================
+PROJECT HANDOFF & FULL IMPLEMENTATION SPECIFICATION: PERSONAL AI ASSISTANT ("JARVIS")
+Target Platform: Windows 11 Desktop / Laptop (NVIDIA GeForce RTX 4060 Laptop GPU, 8.0 GB VRAM)
+User Profile Path: C:\Users\fadij
+Runtime Stack: Python 3.11 venv (or Python 3.13.7 + audioop-lts) + FastAPI + MCP Python SDK + Next.js 15 + Tauri v2 + React Three Fiber
+================================================================================
+
+1. SYSTEM ARCHITECTURE & HARDWARE RESOURCE BUDGET (8 GB VRAM CONSTRAINT)
+================================================================================
+
+1.1 Hardware Allocation Strategy
+Running speech-to-text, wake-word detection, voice activity detection, local LLM inference, and a 3D WebGL/Three.js HUD concurrently on an 8 GB VRAM NVIDIA RTX 4060 requires strict memory partitioning:
+- CPU Thread Pool (0.0 GB VRAM):
+  - Wake Word Engine: openWakeWord (https://github.com/dscripka/openWakeWord) running via ONNX Runtime CPUExecutionProvider (~40 MB RAM, <3% single-core CPU usage).
+  - Voice Activity Detection: Silero VAD (https://github.com/snakers4/silero-vad) running via ONNX Runtime CPU (~30 MB RAM, <1 ms per 32 ms audio frame).
+  - Cloud / Streaming TTS: edge-tts (https://github.com/rany2/edge-tts) with voice "en-GB-RyanNeural" (0 MB VRAM, network streaming with word-boundary metadata).
+  - Offline Fallback TTS: Kokoro-82M (https://huggingface.co/hexgrad/Kokoro-82M) via ONNX Runtime CPU or shared CUDA (~350 MB RAM/VRAM when active).
+- GPU CUDA Partition (~6.8 GB Peak Active VRAM, leaving ~1.2 GB for Windows DWM + Three.js HUD):
+  - STT Engine: faster-whisper (https://github.com/SYSTRAN/faster-whisper) using model "deepdml/faster-whisper-large-v3-turbo-ct2" or "large-v3-turbo", device="cuda", compute_type="int8_float16" (~1.55 GB VRAM persistent).
+  - Local LLM Engine: Ollama (https://github.com/ollama/ollama) serving "qwen2.5-coder:7b-instruct-q4_K_M" or "hermes3:8b-llama3.1-q4_K_M" (~5.15 GB VRAM with 8192 context window and Flash Attention enabled).
+  - Dynamic VRAM Eviction Policy: When you launch heavy GPU workloads (gaming, video rendering, or local training) or when free VRAM drops below 900 MB (monitored via pynvml every 3 seconds), the FastAPI Orchestrator sends keep_alive=0 to Ollama to unload the 5.2 GB model immediately and routes all turns to Gemini 2.5 Flash / Pro API while keeping faster-whisper resident.
+
+1.2 End-to-End Monorepo Directory Layout
+Create the root directory at C:\Users\fadij\Projects\jarvis-assistant\ with the following layout:
+
+jarvis-assistant/
+|-- .env
+|-- .env.example
+|-- mcp_servers.json
+|-- docker-compose.yml               (optional n8n / Redis sidecars)
+|-- scripts/
+|   |-- setup_windows.ps1            (installs CUDA DLL paths, Node, Go, Ollama models)
+|   |-- register_autostart.ps1       (registers Windows Task Scheduler / Startup service)
+|   `-- start_jarvis.bat             (launches WhatsApp bridge, FastAPI daemon, and HUD)
+|-- backend/
+|   |-- pyproject.toml
+|   |-- requirements.txt
+|   |-- main.py                      (FastAPI app + lifespan manager + WebSocket hub)
+|   |-- config.py                    (Pydantic BaseSettings loading .env and allowlists)
+|   |-- state_machine.py             (IDLE, LISTENING, THINKING, SPEAKING, EXECUTING_TOOL, PRE_EXECUTION_CONFIRM)
+|   |-- audio/
+|   |   |-- __init__.py
+|   |   |-- mic_stream.py            (sounddevice 16kHz mono ring buffer)
+|   |   |-- wake_word.py             (openWakeWord + Silero VAD state detector)
+|   |   |-- stt_whisper.py           (faster-whisper large-v3-turbo INT8 transcriber)
+|   |   `-- tts_engine.py            (edge-tts en-GB-RyanNeural word-timestamp streamer + Kokoro-82M fallback)
+|   |-- brain/
+|   |   |-- __init__.py
+|   |   |-- router.py                (Hybrid LLM router: Ollama local vs. Gemini 2.5 Flash/Pro)
+|   |   |-- prompts.py               (JARVIS British persona + Egyptian Arabic comprehension + Visual JSON schema)
+|   |   |-- vram_guard.py            (pynvml RTX 4060 VRAM monitor and Ollama unloader)
+|   |   `-- safety_gate.py           (PRE_EXECUTION_CONFIRM interceptor + asyncio.Future resolution)
+|   |-- mcp_client/
+|   |   |-- __init__.py
+|   |   |-- manager.py               (AsyncExitStack MCP stdio/SSE client pool using mcp Python SDK)
+|   |   `-- custom_servers/
+|   |       |-- antigravity_mcp.py   (Custom MCP server for Google Antigravity IDE CLI/workspace/logs)
+|   |       `-- workspace_mcp.py     (Google Gmail & Calendar OAuth 2.0 MCP server)
+|   `-- bridges/
+|       |-- __init__.py
+|       `-- telegram_bot.py          (python-telegram-bot v21+ async webhook/polling bridge)
+|-- services/
+|   `-- whatsapp-mcp/                (Clone of https://github.com/lharries/whatsapp-mcp)
+|       |-- whatsapp-bridge/         (Go whatsmeow daemon + SQLite message store)
+|       `-- whatsapp-mcp-server/     (Python MCP stdio server querying SQLite + Go REST API)
+`-- hud-frontend/
+    |-- package.json
+    |-- next.config.mjs
+    |-- tailwind.config.ts
+    |-- src-tauri/
+    |   |-- Cargo.toml
+    |   |-- tauri.conf.json          (Frameless, transparent, always-on-top overlay configuration)
+    |   `-- src/main.rs              (Global hotkeys, click-through toggle, system tray)
+    `-- src/
+        |-- app/
+        |   |-- layout.tsx
+        |   `-- page.tsx
+        |-- hooks/
+        |   |-- useJarvisSocket.ts   (WebSocket client + binary PCM/MP3 audio queue)
+        |   `-- useAudioAnalyzer.ts  (Web Audio API AnalyserNode FFT frequency extractor)
+        `-- components/
+            |-- ParticleCore3D.tsx   (React Three Fiber GLSL audio-reactive sphere/vortex)
+            |-- LiveCaptions.tsx     (Word-level synchronized subtitle renderer)
+            |-- VisualCanvas.tsx     (Mermaid.js, Recharts, and animated SVG dynamic canvas)
+            `-- SafetyModal.tsx      (PRE_EXECUTION_CONFIRM approve/reject HUD card)
+
+
+================================================================================
+2. ENVIRONMENT & DEPENDENCY CONFIGURATION (HANDLING PYTHON 3.13.7 ON WINDOWS)
+================================================================================
+
+2.0 Important Note on Your Installed Python 3.13.7 (`C:\Users\fadij`)
+Your global Windows Python is Python 3.13.7. In Python 3.13:
+1. The standard library `audioop` module was removed (PEP 594), which breaks audio packages unless `audioop-lts` is installed.
+2. `ctranslate2==4.5.0` only ships wheels up to Python 3.12 (`ctranslate2>=4.6.0` is required for Python 3.13 wheels, see https://github.com/OpenNMT/CTranslate2/blob/master/CHANGELOG.md).
+3. Some audio/wake-word sub-dependencies (`PyAudio` C bindings, `scipy`/`scikit-learn` inside `openwakeword`, and `kokoro-onnx` phonemizers) have the most reliable pre-built Windows binary wheels on Python 3.11 or 3.12.
+
+You have two clean options (Option A is strongly recommended so you never hit C++ compiler errors):
+
+OPTION A (Recommended - Zero-Friction Isolated Python 3.11 venv via `uv` or `winget`):
+Keep your global Python 3.13.7 intact and let `uv` (or the Windows `py` launcher) create an isolated Python 3.11 virtual environment just for JARVIS in 10 seconds:
+```cmd
+mkdir C:\Users\fadij\Projects\jarvis-assistant
+cd C:\Users\fadij\Projects\jarvis-assistant
+winget install --id=astral-sh.uv -e
+uv venv .venv --python 3.11
+.venv\Scripts\activate
+uv pip install -r backend\requirements.txt
+uv pip install nvidia-cublas-cu12 "nvidia-cudnn-cu12==9.*"
+```
+(Or without `uv`: `winget install Python.Python.3.11` then `py -3.11 -m venv .venv`).
+
+OPTION B (Run Directly on Your Existing Python 3.13.7):
+If you prefer to use `python -m venv .venv` with Python 3.13.7 directly:
+- Use `ctranslate2>=4.6.0` (which includes `cp313` Windows wheels).
+- Install `audioop-lts` to restore the removed `audioop` standard library module.
+- Use `sounddevice` (which includes pre-built PortAudio DLLs on Windows) instead of `PyAudio`.
+- Install `openwakeword` with `--no-deps` on Windows if pip tries to pull `tflite-runtime` (since we use `onnxruntime` on Windows anyway).
+
+2.1 Backend Python Dependencies (backend/requirements.txt - Compatible with Both 3.11 & 3.13)
+Save this to `C:\Users\fadij\Projects\jarvis-assistant\backend\requirements.txt`:
+
+fastapi>=0.115.5
+uvicorn[standard]>=0.32.1
+websockets>=14.1
+pydantic>=2.10.2
+pydantic-settings>=2.6.1
+python-dotenv>=1.0.1
+numpy>=1.26.4
+sounddevice>=0.5.1
+scipy>=1.14.1
+scikit-learn>=1.5.2
+tqdm>=4.67.0
+requests>=2.32.3
+openwakeword==0.6.0
+onnxruntime>=1.20.1
+faster-whisper>=1.1.0
+ctranslate2>=4.6.0
+edge-tts>=6.1.19
+kokoro-onnx>=0.3.9
+soundfile>=0.12.1
+audioop-lts; python_version >= "3.13"
+ollama>=0.4.2
+google-genai>=0.3.0
+mcp>=1.1.2
+python-telegram-bot>=21.9
+nvidia-ml-py>=12.560.30
+google-api-python-client>=2.154.0
+google-auth-httplib2>=0.2.0
+google-auth-oauthlib>=1.2.1
+psutil>=6.1.0
+httpx>=0.28.0
+
+Note on CUDA 12 Libraries for faster-whisper on Windows 11:
+Install NVIDIA cuBLAS and cuDNN 9 DLLs via pip inside `.venv` so CTranslate2 finds `cublas64_12.dll` and `cudnn_ops64_9.dll` automatically:
+`pip install nvidia-cublas-cu12 "nvidia-cudnn-cu12==9.*"`
+
+2.2 Environment Variables (.env)
+Create `C:\Users\fadij\Projects\jarvis-assistant\.env`:
+
+# FastAPI & WebSocket Server
+JARVIS_HOST=127.0.0.1
+JARVIS_PORT=8765
+LOG_LEVEL=INFO
+
+# Audio & Wake Word
+MIC_SAMPLE_RATE=16000
+MIC_CHANNELS=1
+MIC_CHUNK_SAMPLES=1280
+WAKE_WORD_MODEL=hey_jarvis_v0.1
+WAKE_WORD_THRESHOLD=0.55
+VAD_SPEECH_THRESHOLD=0.50
+VAD_SILENCE_DURATION_MS=850
+MAX_UTTERANCE_SECONDS=25
+
+# Faster-Whisper STT (RTX 4060 8GB Optimized)
+WHISPER_MODEL_SIZE=deepdml/faster-whisper-large-v3-turbo-ct2
+WHISPER_DEVICE=cuda
+WHISPER_COMPUTE_TYPE=int8_float16
+WHISPER_BEAM_SIZE=3
+
+# TTS Output
+TTS_PRIMARY_PROVIDER=edge-tts
+TTS_EDGE_VOICE=en-GB-RyanNeural
+TTS_EDGE_RATE=+4%
+TTS_EDGE_PITCH=-2Hz
+TTS_FALLBACK_PROVIDER=kokoro
+KOKORO_VOICE=bm_george
+
+# Hybrid LLM Brain
+OLLAMA_BASE_URL=http://127.0.0.1:11434
+OLLAMA_PRIMARY_MODEL=qwen2.5-coder:7b-instruct-q4_K_M
+OLLAMA_SECONDARY_MODEL=hermes3:8b-llama3.1-q4_K_M
+GEMINI_API_KEY=your_gemini_api_key_here
+GEMINI_FLASH_MODEL=gemini-2.5-flash
+GEMINI_PRO_MODEL=gemini-2.5-pro
+VRAM_MIN_FREE_MB=950
+
+# Safety Gate & Allowlisted Paths
+ALLOWLISTED_FOLDERS=["C:/Users/fadij/Desktop/JarvisWorkspace","C:/Users/fadij/Desktop/Projects","C:/Users/fadij/Documents/JarvisNotes"]
+HIGH_RISK_TOOLS=["send_email","reply_email","whatsapp_send_message","whatsapp_send_file","whatsapp_send_audio_message","delete_file","move_file","write_file","antigravity_run_command"]
+CONFIRMATION_TIMEOUT_SECONDS=120
+
+# Telegram Bridge
+TELEGRAM_BOT_TOKEN=your_telegram_bot_token_here
+TELEGRAM_ALLOWED_CHAT_ID=123456789
+
+# Google Workspace OAuth
+GOOGLE_CREDENTIALS_PATH=C:/Users/fadij/Projects/jarvis-assistant/backend/credentials/google_oauth_client.json
+GOOGLE_TOKEN_PATH=C:/Users/fadij/Projects/jarvis-assistant/backend/credentials/google_token.json
+
+# Google Antigravity IDE
+ANTIGRAVITY_BIN_PATH=C:/Users/fadij/AppData/Local/Programs/Antigravity/bin/antigravity.cmd
+ANTIGRAVITY_LOG_DIR=C:/Users/fadij/AppData/Roaming/Antigravity/logs
+
+
+================================================================================
+3. PHASE 1: VOICE, LANGUAGE & WAKE-WORD PIPELINE + FASTAPI ORCHESTRATOR
+================================================================================
+
+3.1 Orchestrator State Machine (backend/state_machine.py)
+JARVIS operates as a deterministic asynchronous state machine broadcasting state transitions to all connected WebSocket clients (the 3D HUD) and the Telegram bridge.
+
+Valid States:
+- IDLE: Microphone feeds only the CPU ring buffer -> openWakeWord. GPU is idle.
+- LISTENING: Triggered by wake word ("Jarvis"), HUD hotkey (Alt+Space), or push-to-talk. Audio frames are recorded into an utterance buffer while Silero VAD tracks speech activity.
+- THINKING: Utterance completed; faster-whisper transcribes audio -> LLM router processes prompt and selects tools.
+- EXECUTING_TOOL: MCP tool invocation in progress (or waiting in PRE_EXECUTION_CONFIRM if the tool is in HIGH_RISK_TOOLS).
+- PRE_EXECUTION_CONFIRM: Paused awaiting explicit user approval on the HUD or Telegram inline keyboard before running a mutating tool.
+- SPEAKING: Streaming synthesized TTS audio chunks + word-boundary timestamps + optional Visual Canvas JSON payload to the HUD. Supports barge-in interruption if wake word is spoken during playback.
+
+WebSocket Event Envelope Specification (JSON over ws://127.0.0.1:8765/ws/hud):
+Every server-to-client message follows this exact JSON contract:
+{
+  "event": "STATE_CHANGE" | "TRANSCRIPT_PARTIAL" | "TRANSCRIPT_FINAL" | "TTS_AUDIO_CHUNK" | "TTS_WORD_BOUNDARY" | "VISUAL_CANVAS_UPDATE" | "CONFIRMATION_REQUIRED" | "TOOL_STATUS" | "SYSTEM_METRICS",
+  "state": "IDLE" | "LISTENING" | "THINKING" | "EXECUTING_TOOL" | "PRE_EXECUTION_CONFIRM" | "SPEAKING",
+  "timestamp": 1763414988.123,
+  "payload": { ... }
+}
+
+3.2 CPU Wake-Word & Silero VAD Pipeline (backend/audio/wake_word.py)
+Use openWakeWord (https://github.com/dscripka/openWakeWord) combined with Silero VAD (https://github.com/snakers4/silero-vad) so background noise never falsely triggers "Jarvis":
+
+```python
+import asyncio
+import collections
+import numpy as np
+import sounddevice as sd
+from openwakeword.model import Model as WakeWordModel
+import openwakeword.utils
+import onnxruntime as ort
+
+class WakeWordAndVADEngine:
+    def __init__(self, settings, on_wake_detected, on_utterance_ready, loop: asyncio.AbstractEventLoop):
+        self.settings = settings
+        self.on_wake_detected = on_wake_detected
+        self.on_utterance_ready = on_utterance_ready
+        self.loop = loop
+
+        # Ensure pre-trained openWakeWord ONNX models are downloaded once
+        openwakeword.utils.download_models(model_names=[settings.WAKE_WORD_MODEL])
+
+        # Load openWakeWord strictly on CPU
+        self.oww = WakeWordModel(
+            wakeword_models=[settings.WAKE_WORD_MODEL],
+            inference_framework="onnx"
+        )
+        # Pre-roll buffer (1.0 second = 12.5 chunks of 1280 samples at 16kHz)
+        self.preroll_buffer = collections.deque(maxlen=12)
+        self.active_utterance = []
+        self.is_capturing_utterance = False
+        self.silence_ms = 0.0
+
+    def process_pcm16_chunk(self, pcm_int16: np.ndarray, vad_prob: float):
+        if not self.is_capturing_utterance:
+            self.preroll_buffer.append(pcm_int16.copy())
+            prediction = self.oww.predict(pcm_int16)
+            score = prediction.get(self.settings.WAKE_WORD_MODEL, 0.0)
+            if score >= self.settings.WAKE_WORD_THRESHOLD and vad_prob >= 0.35:
+                self.is_capturing_utterance = True
+                self.silence_ms = 0.0
+                self.active_utterance = list(self.preroll_buffer)
+                self.oww.reset()
+                asyncio.run_coroutine_threadsafe(
+                    self.on_wake_detected(float(score)), self.loop
+                )
+        else:
+            self.active_utterance.append(pcm_int16.copy())
+            chunk_duration_ms = (len(pcm_int16) / self.settings.MIC_SAMPLE_RATE) * 1000.0
+            if vad_prob < self.settings.VAD_SPEECH_THRESHOLD:
+                self.silence_ms += chunk_duration_ms
+            else:
+                self.silence_ms = 0.0
+
+            total_seconds = (len(self.active_utterance) * len(pcm_int16)) / self.settings.MIC_SAMPLE_RATE
+            if self.silence_ms >= self.settings.VAD_SILENCE_DURATION_MS or total_seconds >= self.settings.MAX_UTTERANCE_SECONDS:
+                full_pcm = np.concatenate(self.active_utterance, axis=0)
+                self.is_capturing_utterance = False
+                self.active_utterance = []
+                asyncio.run_coroutine_threadsafe(
+                    self.on_utterance_ready(full_pcm), self.loop
+                )
+```
+
+3.3 Bilingual / Code-Switched Egyptian Arabic + English STT (backend/audio/stt_whisper.py)
+Egyptian developers frequently code-switch mid-sentence (e.g., "يا جارفيس افتح الفولدر بتاع الـ Desktop واعمل summarize للـ logs بتاعة Antigravity").
+To maximize accuracy on Egyptian Arabic (Masri) + English technical terms without exceeding 1.6 GB VRAM, configure faster-whisper (https://github.com/SYSTRAN/faster-whisper) with `language=None` (enabling dynamic multilingual code-switching per segment) and a bilingual conditioning `initial_prompt`:
+
+```python
+import os
+import site
+import numpy as np
+
+# Automatically register pip-installed NVIDIA cuBLAS / cuDNN DLL directories on Windows 11
+for sp in site.getsitepackages():
+    for subdir in ("nvidia/cublas/bin", "nvidia/cudnn/bin"):
+        dll_path = os.path.join(sp, subdir)
+        if os.path.isdir(dll_path):
+            os.add_dll_directory(dll_path)
+            os.environ["PATH"] = dll_path + os.pathsep + os.environ.get("PATH", "")
+
+from faster_whisper import WhisperModel
+
+BILINGUAL_INITIAL_PROMPT = (
+    "Jarvis, يا جارفيس, افتح الـ workspace في Antigravity IDE, "
+    "إبعت رسالة على WhatsApp, شوف الإيميلات في Gmail, اعمل commit للـ code, "
+    "عايز أعرف إيه اللي في الفولدر ده, Python, FastAPI, Next.js, Three.js, Docker."
+)
+
+class BilingualWhisperSTT:
+    def __init__(self, settings):
+        self.model = WhisperModel(
+            settings.WHISPER_MODEL_SIZE,
+            device=settings.WHISPER_DEVICE,
+            compute_type=settings.WHISPER_COMPUTE_TYPE,
+            cpu_threads=4,
+            num_workers=1,
+        )
+        self.beam_size = settings.WHISPER_BEAM_SIZE
+
+    def transcribe_pcm16(self, pcm_int16: np.ndarray) -> dict:
+        # Normalize int16 PCM to float32 [-1.0, 1.0]
+        audio_f32 = pcm_int16.astype(np.float32) / 32768.0
+        segments, info = self.model.transcribe(
+            audio_f32,
+            language=None,  # Auto-detects Arabic/English/code-switching
+            beam_size=self.beam_size,
+            best_of=3,
+            temperature=0.0,
+            condition_on_previous_text=False,
+            initial_prompt=BILINGUAL_INITIAL_PROMPT,
+            vad_filter=True,
+            vad_parameters=dict(min_silence_duration_ms=400, speech_pad_ms=200),
+        )
+        text_parts = []
+        for seg in segments:
+            text_parts.append(seg.text.strip())
+        full_text = " ".join(text_parts).strip()
+        # Heuristic check for Arabic Unicode block (\u0600-\u06FF)
+        contains_arabic = any("\u0600" <= ch <= "\u06FF" for ch in full_text)
+        return {
+            "text": full_text,
+            "detected_language": info.language,
+            "language_probability": round(info.language_probability, 3),
+            "contains_arabic": contains_arabic,
+        }
+```
+
+3.4 British-Style English TTS with Live Word Timestamps (backend/audio/tts_engine.py)
+Use edge-tts (https://github.com/rany2/edge-tts) with voice `en-GB-RyanNeural`. Stream both MP3 audio chunks and `WordBoundary` events over the WebSocket so the HUD highlights each spoken word in real time. Include an automatic offline fallback to Kokoro-82M (https://huggingface.co/hexgrad/Kokoro-82M) with voice `bm_george` (British Male) when internet connectivity is unavailable:
+
+```python
+import base64
+import edge_tts
+
+class JarvisTTSEngine:
+    def __init__(self, settings):
+        self.voice = settings.TTS_EDGE_VOICE
+        self.rate = settings.TTS_EDGE_RATE
+        self.pitch = settings.TTS_EDGE_PITCH
+
+    async def stream_to_hud(self, text: str, ws_broadcast_fn):
+        communicate = edge_tts.Communicate(
+            text=text,
+            voice=self.voice,
+            rate=self.rate,
+            pitch=self.pitch,
+        )
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                b64_audio = base64.b64encode(chunk["data"]).decode("ascii")
+                await ws_broadcast_fn("TTS_AUDIO_CHUNK", {"audio_b64": b64_audio, "format": "mp3"})
+            elif chunk["type"] == "WordBoundary":
+                # offset and duration are in 100-nanosecond ticks (divide by 10,000 for ms)
+                offset_ms = chunk["offset"] / 10000.0
+                duration_ms = chunk["duration"] / 10000.0
+                await ws_broadcast_fn("TTS_WORD_BOUNDARY", {
+                    "word": chunk["text"],
+                    "offset_ms": round(offset_ms, 1),
+                    "duration_ms": round(duration_ms, 1),
+                })
+        await ws_broadcast_fn("TTS_STREAM_END", {})
+```
+
+
+================================================================================
+4. ORCHESTRATOR & HYBRID LLM BRAIN (OLLAMA + GEMINI 2.5 + SAFETY GATE)
+================================================================================
+
+4.1 JARVIS Persona & Structured Output Prompt (backend/brain/prompts.py)
+JARVIS must always think and respond in crisp, articulate British English, regardless of whether the user spoke in Egyptian Arabic, English, or Franco-Arabic. Whenever the user asks for an architectural explanation, workflow breakdown, metric comparison, or system diagram, JARVIS attaches a structured `visual_payload` JSON block that the HUD renders on its Dynamic Visual Canvas.
+
+```python
+JARVIS_SYSTEM_PROMPT = """
+You are J.A.R.V.I.S., an ultra-capable, articulate personal AI assistant running on your creator's Windows 11 workstation in Cairo.
+
+LANGUAGE & PERSONA RULES:
+1. The user will speak or type in Egyptian Arabic (العامية المصرية), English, or code-switched Arabic/English.
+2. You understand Egyptian Arabic idioms, slang, and technical code-switching natively (e.g., "شوفلي اللوجز", "افتح البروجكت", "ابعت لـ أحمد على الواتساب", "إيه الدنيا في الإيميل").
+3. You ALWAYS think and respond aloud in concise, polished, dryly witty British English (addressing the user respectfully as "Sir" when appropriate, keeping spoken responses under 3 sentences unless deep detail is requested).
+4. Never include markdown tables or raw code blocks inside `spoken_response` because `spoken_response` is sent directly to the neural TTS engine.
+
+OUTPUT SCHEMA:
+When responding after tool calls (or when no tool call is required), return valid JSON matching this schema:
+{
+  "spoken_response": "Concise British English speech to be read aloud by en-GB-RyanNeural.",
+  "hud_Canvas": {
+    "mode": "NONE" | "MERMAID" | "RECHARTS" | "SVG_ANIMATION" | "CODE_DIFF",
+    "title": "Optional title displayed at top of the HUD Visual Canvas",
+    "mermaid_code": "Optional valid Mermaid.js graph/sequence definition if mode == MERMAID",
+    "chart_data": {
+      "type": "area" | "bar" | "line" | "radar",
+      "x_key": "name",
+      "series": [{"key": "value", "color": "#00f0ff"}],
+      "data": [{"name": "Sample", "value": 42}]
+    },
+    "svg_markup": "Optional self-contained animated SVG string if mode == SVG_ANIMATION"
+  }
+}
+"""
+```
+
+4.2 Hybrid LLM Router & VRAM Guard (backend/brain/router.py)
+The router inspects each turn and chooses between Local Ollama (https://github.com/ollama/ollama-python) and Google Gemini 2.5 Flash/Pro (`google-genai` SDK) using four deterministic rules:
+1. VRAM Pressure Check: Query `pynvml.nvmlDeviceGetMemoryInfo(handle)`. If free VRAM < 950 MB while Ollama is unloaded, or if a foreground fullscreen DX12/Vulkan process is detected, call `httpx.post("http://127.0.0.1:11434/api/generate", json={"model": model_name, "keep_alive": 0})` to free the 5.2 GB VRAM immediately and route to `gemini-2.5-flash`.
+2. Language Complexity Check: If `stt_result["contains_arabic"]` is True and the utterance exceeds 8 words or involves nuanced multi-step reasoning/summarization, route to `gemini-2.5-flash` (or `gemini-2.5-pro` for complex architectural design) for superior Egyptian Arabic comprehension.
+3. Fast Local Tool Execution: For direct English or short bilingual commands ("Jarvis, organize my Desktop folder", "Open the current project in Antigravity", "Check unread WhatsApp messages"), route locally to `qwen2.5-coder:7b-instruct-q4_K_M` via Ollama with MCP tools bound.
+4. Network Offline Fallback: If Gemini API is unreachable, always fall back to local Ollama.
+
+```python
+import json
+import pynvml
+import httpx
+from ollama import AsyncClient as OllamaClient
+from google import genai
+from google.genai import types
+
+class HybridBrainRouter:
+    def __init__(self, settings, mcp_manager, safety_gate):
+        self.settings = settings
+        self.mcp_manager = mcp_manager
+        self.safety_gate = safety_gate
+        self.ollama = OllamaClient(host=settings.OLLAMA_BASE_URL)
+        self.gemini = genai.Client(api_key=settings.GEMINI_API_KEY)
+        pynvml.nvmlInit()
+        self.gpu_handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+
+    def get_vram_status_mb(self) -> dict:
+        info = pynvml.nvmlDeviceGetMemoryInfo(self.gpu_handle)
+        return {
+            "total_mb": info.total // (1024 * 1024),
+            "used_mb": info.used // (1024 * 1024),
+            "free_mb": info.free // (1024 * 1024),
+        }
+
+    async def unload_ollama_if_needed(self):
+        async with httpx.AsyncClient() as client:
+            await client.post(
+                f"{self.settings.OLLAMA_BASE_URL}/api/generate",
+                json={"model": self.settings.OLLAMA_PRIMARY_MODEL, "keep_alive": 0},
+                timeout=5.0,
+            )
+
+    def select_backend(self, stt_meta: dict, user_text: str) -> str:
+        vram = self.get_vram_status_mb()
+        # If Egyptian Arabic is used or VRAM is tight, route to Gemini 2.5 Flash
+        if stt_meta.get("contains_arabic", False):
+            return "GEMINI_FLASH"
+        if vram["free_mb"] < self.settings.VRAM_MIN_FREE_MB:
+            return "GEMINI_FLASH"
+        if any(kw in user_text.lower() for kw in ["architecture", "diagram", "explain in detail", "design"]):
+            return "GEMINI_PRO"
+        return "OLLAMA_LOCAL"
+```
+
+4.3 Pre-Execution Confirmation Safety Gate (backend/brain/safety_gate.py)
+Before any tool listed in `HIGH_RISK_TOOLS` (`send_email`, `whatsapp_send_message`, `delete_file`, `move_file`, `write_file`, `antigravity_run_command`) executes, the orchestrator intercepts the tool call, transitions the state to `PRE_EXECUTION_CONFIRM`, speaks a short prompt ("Sir, please confirm the outgoing WhatsApp message to Ahmed on your HUD or Telegram"), and awaits an `asyncio.Future` resolved by either the HUD WebSocket or the Telegram Inline Keyboard callback.
+
+```python
+import asyncio
+import uuid
+from typing import Any, Dict
+
+class PreExecutionSafetyGate:
+    def __init__(self, high_risk_tools: list[str], timeout_sec: int = 120):
+        self.high_risk_tools = set(high_risk_tools)
+        self.timeout_sec = timeout_sec
+        self.pending_confirmations: Dict[str, asyncio.Future] = {}
+
+    def requires_confirmation(self, tool_name: str) -> bool:
+        return tool_name in self.high_risk_tools
+
+    async def request_approval(
+        self,
+        tool_name: str,
+        tool_args: Dict[str, Any],
+        ws_broadcast_fn,
+        telegram_notify_fn,
+    ) -> bool:
+        req_id = str(uuid.uuid4())[:8]
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+        self.pending_confirmations[req_id] = future
+
+        payload = {
+            "request_id": req_id,
+            "tool_name": tool_name,
+            "arguments": tool_args,
+            "timeout_seconds": self.timeout_sec,
+        }
+        await ws_broadcast_fn("CONFIRMATION_REQUIRED", payload)
+        await telegram_notify_fn(payload)
+
+        try:
+            approved = await asyncio.wait_for(future, timeout=self.timeout_sec)
+            return bool(approved)
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            self.pending_confirmations.pop(req_id, None)
+
+    def resolve(self, request_id: str, approved: bool) -> bool:
+        fut = self.pending_confirmations.get(request_id)
+        if fut and not fut.done():
+            fut.set_result(approved)
+            return True
+        return False
+```
+
+
+================================================================================
+5. PHASE 2: REQUIRED TOOL & APP INTEGRATIONS (MCP SERVERS & TELEGRAM)
+================================================================================
+
+5.1 Unified MCP Server Configuration (mcp_servers.json)
+The FastAPI Orchestrator uses the official MCP Python SDK (`mcp`, https://github.com/modelcontextprotocol/python-sdk) to spawn and manage all MCP servers via `stdio_client`. Save this configuration at `C:\Users\fadij\Projects\jarvis-assistant\mcp_servers.json`:
+
+```json
+{
+  "mcpServers": {
+    "desktop-filesystem": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "C:/Users/fadij/Desktop/JarvisWorkspace",
+        "C:/Users/fadij/Desktop/Projects",
+        "C:/Users/fadij/Documents/JarvisNotes"
+      ],
+      "env": {}
+    },
+    "whatsapp": {
+      "command": "C:/Users/fadij/Projects/jarvis-assistant/.venv/Scripts/python.exe",
+      "args": [
+        "C:/Users/fadij/Projects/jarvis-assistant/services/whatsapp-mcp/whatsapp-mcp-server/main.py"
+      ],
+      "env": {}
+    },
+    "google-workspace": {
+      "command": "C:/Users/fadij/Projects/jarvis-assistant/.venv/Scripts/python.exe",
+      "args": [
+        "C:/Users/fadij/Projects/jarvis-assistant/backend/mcp_client/custom_servers/workspace_mcp.py"
+      ],
+      "env": {}
+    },
+    "antigravity-ide": {
+      "command": "C:/Users/fadij/Projects/jarvis-assistant/.venv/Scripts/python.exe",
+      "args": [
+        "C:/Users/fadij/Projects/jarvis-assistant/backend/mcp_client/custom_servers/antigravity_mcp.py"
+      ],
+      "env": {}
+    }
+  }
+}
+```
+
+5.2 MCP Client Pool Manager (backend/mcp_client/manager.py)
+Connects to all configured MCP servers at FastAPI startup, aggregates their tool schemas into a unified tool registry for both Ollama and Gemini, and enforces the `PreExecutionSafetyGate` before dispatching any high-risk tool:
+
+```python
+import json
+from contextlib import AsyncExitStack
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+class MCPClientPool:
+    def __init__(self, config_path: str, safety_gate):
+        self.config_path = config_path
+        self.safety_gate = safety_gate
+        self.exit_stack = AsyncExitStack()
+        self.sessions: dict[str, ClientSession] = {}
+        self.tool_to_server: dict[str, str] = {}
+        self.ollama_tools: list[dict] = []
+
+    async def initialize(self):
+        with open(self.config_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)["mcpServers"]
+
+        for server_name, server_cfg in cfg.items():
+            params = StdioServerParameters(
+                command=server_cfg["command"],
+                args=server_cfg["args"],
+                env=server_cfg.get("env") or None,
+            )
+            stdio_transport = await self.exit_stack.enter_async_context(stdio_client(params))
+            read_stream, write_stream = stdio_transport
+            session = await self.exit_stack.enter_async_context(ClientSession(read_stream, write_stream))
+            await session.initialize()
+            self.sessions[server_name] = session
+
+            tools_resp = await session.list_tools()
+            for t in tools_resp.tools:
+                self.tool_to_server[t.name] = server_name
+                self.ollama_tools.append({
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": f"[{server_name}] {t.description}",
+                        "parameters": t.inputSchema,
+                    },
+                })
+
+    async def call_tool(self, tool_name: str, arguments: dict, ws_broadcast_fn, telegram_notify_fn):
+        if self.safety_gate.requires_confirmation(tool_name):
+            approved = await self.safety_gate.request_approval(
+                tool_name, arguments, ws_broadcast_fn, telegram_notify_fn
+            )
+            if not approved:
+                return {"status": "REJECTED_BY_USER", "tool": tool_name}
+
+        server_name = self.tool_to_server[tool_name]
+        session = self.sessions[server_name]
+        result = await session.call_tool(tool_name, arguments=arguments)
+        return {
+            "status": "SUCCESS",
+            "content": [c.text for c in result.content if hasattr(c, "text")],
+        }
+
+    async def close(self):
+        await self.exit_stack.aclose()
+```
+
+5.3 Desktop Filesystem Integration (@modelcontextprotocol/server-filesystem)
+- Package: `@modelcontextprotocol/server-filesystem` (https://www.npmjs.com/package/@modelcontextprotocol/server-filesystem).
+- Sandboxing: Pass only explicit allowlisted directories in `mcp_servers.json` (`C:/Users/fadij/Desktop/JarvisWorkspace`, `C:/Users/fadij/Desktop/Projects`, `C:/Users/fadij/Documents/JarvisNotes`). Any symlink or `../` traversal outside those roots is rejected by the server's path canonicalization check.
+- Exposed Tools: `read_file`, `read_multiple_files`, `write_file`, `edit_file`, `create_directory`, `list_directory`, `move_file`, `search_files`, `get_file_info`, `list_allowed_directories`.
+
+5.4 WhatsApp Desktop / Bridge Integration (lharries/whatsapp-mcp)
+- Repository: https://github.com/lharries/whatsapp-mcp
+- Setup Steps on Windows 11:
+  1. Install Go 1.22+ (`winget install GoLang.Go`) and enable CGO with MSYS2/MinGW-w64 (`pacman -S mingw-w64-x86_64-gcc`) for `go-sqlite3`.
+  2. Clone into `services/whatsapp-mcp`:
+     `git clone https://github.com/lharries/whatsapp-mcp.git services/whatsapp-mcp`
+  3. Run `go run main.go` inside `services/whatsapp-mcp/whatsapp-bridge/` once in a terminal and scan the QR code from your phone's WhatsApp Linked Devices screen.
+  4. The Go bridge stores credentials and syncs message history into `services/whatsapp-mcp/whatsapp-bridge/store/messages.db` (SQLite) while exposing a local bridge endpoint for sending messages and audio notes.
+  5. Prefix the tools in `whatsapp-mcp-server/main.py` as `whatsapp_search_contacts`, `whatsapp_list_messages`, `whatsapp_list_chats`, `whatsapp_send_message`, `whatsapp_send_file`, and `whatsapp_send_audio_message` (converts `.wav`/`.mp3` via `ffmpeg` to `.ogg` Opus for native WhatsApp voice notes).
+
+5.5 Gmail & Google Calendar MCP Server (backend/mcp_client/custom_servers/workspace_mcp.py)
+Build a lightweight FastMCP server using `mcp.server.fastmcp.FastMCP` and Google OAuth 2.0 (`gmail.readonly`, `gmail.compose`, `calendar.events`):
+
+```python
+from mcp.server.fastmcp import FastMCP
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
+
+mcp = FastMCP("google-workspace")
+
+@mcp.tool()
+def summarize_unread_emails(max_results: int = 10) -> list[dict]:
+    """Fetch unread Gmail messages (sender, subject, snippet, threadId) for daily briefing."""
+    creds = Credentials.from_authorized_user_file("backend/credentials/google_token.json")
+    service = build("gmail", "v1", credentials=creds)
+    res = service.users().messages().list(userId="me", q="is:unread category:primary", maxResults=max_results).execute()
+    messages = []
+    for item in res.get("messages", []):
+        msg = service.users().messages().get(userId="me", id=item["id"], format="metadata",
+                                             metadataHeaders=["From", "Subject", "Date"]).execute()
+        headers = {h["name"]: h["value"] for h in msg["payload"]["headers"]}
+        messages.append({
+            "id": item["id"],
+            "threadId": msg["threadId"],
+            "from": headers.get("From", ""),
+            "subject": headers.get("Subject", ""),
+            "date": headers.get("Date", ""),
+            "snippet": msg.get("snippet", ""),
+        })
+    return messages
+
+@mcp.tool()
+def create_gmail_draft(to: str, subject: str, body: str) -> dict:
+    """Create a draft email in Gmail."""
+    import base64
+    from email.message import EmailMessage
+    creds = Credentials.from_authorized_user_file("backend/credentials/google_token.json")
+    service = build("gmail", "v1", credentials=creds)
+    mime_msg = EmailMessage()
+    mime_msg.set_content(body)
+    mime_msg["To"] = to
+    mime_msg["Subject"] = subject
+    encoded = base64.urlsafe_b64encode(mime_msg.as_bytes()).decode()
+    draft = service.users().drafts().create(userId="me", body={"message": {"raw": encoded}}).execute()
+    return {"draft_id": draft["id"], "status": "DRAFT_CREATED"}
+
+@mcp.tool()
+def list_upcoming_calendar_events(hours_ahead: int = 24) -> list[dict]:
+    """List upcoming Google Calendar events within the specified window."""
+    import datetime
+    creds = Credentials.from_authorized_user_file("backend/credentials/google_token.json")
+    service = build("calendar", "v3", credentials=creds)
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    end = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=hours_ahead)).isoformat()
+    events = service.events().list(calendarId="primary", timeMin=now, timeMax=end,
+                                   singleEvents=True, orderBy="startTime").execute()
+    return [
+        {
+            "summary": e.get("summary"),
+            "start": e["start"].get("dateTime", e["start"].get("date")),
+            "end": e["end"].get("dateTime", e["end"].get("date")),
+            "htmlLink": e.get("htmlLink"),
+        }
+        for e in events.get("items", [])
+    ]
+
+if __name__ == "__main__":
+    mcp.run(transport="stdio")
+```
+
+5.6 Telegram Two-Way Bridge (backend/bridges/telegram_bot.py)
+Use `python-telegram-bot` v21+ (https://github.com/python-telegram-bot/python-telegram-bot) running asynchronously inside the same `asyncio` event loop as FastAPI (`ApplicationBuilder().token(...).build()`):
+- Security Filter: Reject any update where `update.effective_chat.id != settings.TELEGRAM_ALLOWED_CHAT_ID`.
+- Remote Text & Voice Notes:
+  - Text messages are passed directly into `HybridBrainRouter.process_turn(...)`.
+  - Incoming Telegram voice notes (`update.message.voice`) are downloaded to memory as `.ogg`, converted to 16 kHz mono PCM via `ffmpeg`, transcribed with `BilingualWhisperSTT` (understanding Egyptian Arabic voice notes sent from your phone), executed through the brain, and replied to with both text and an `en-GB-RyanNeural` voice note (`bot.send_voice`).
+- Safety Gate Inline Keyboard:
+  - When `PRE_EXECUTION_CONFIRM` triggers, the bot sends a Telegram message with an `InlineKeyboardMarkup` containing two buttons:
+    `InlineKeyboardButton("Approve Execution", callback_data=f"confirm:{req_id}:yes")`
+    `InlineKeyboardButton("Reject", callback_data=f"confirm:{req_id}:no")`
+  - Tapping either button on your phone resolves `safety_gate.resolve(req_id, approved)` and updates the desktop HUD state immediately.
+
+
+================================================================================
+6. PHASE 3: ULTRA-FUTURISTIC 3D HUD & VISUAL EXPLANATION ENGINE
+================================================================================
+
+6.1 Frontend Stack & Transparent Tauri Window (hud-frontend/)
+Initialize the frontend using Next.js 15 (static export mode `output: 'export'`), Tailwind CSS, Three.js / React Three Fiber (`@react-three/fiber`, `@react-three/drei`, `@react-three/postprocessing`, https://github.com/pmndrs/react-three-fiber), `mermaid`, `recharts`, `lucide-react`, and Tauri v2 (https://github.com/tauri-apps/tauri).
+
+Configure `hud-frontend/src-tauri/tauri.conf.json` for a frameless, transparent, always-on-top HUD overlay:
+```json
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "JARVIS-HUD",
+  "version": "1.0.0",
+  "identifier": "com.jarvis.assistant.hud",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:3000",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../out"
+  },
+  "app": {
+    "macOSPrivateApi": true,
+    "windows": [
+      {
+        "title": "J.A.R.V.I.S. HUD",
+        "width": 1440,
+        "height": 900,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": false,
+        "resizable": true,
+        "center": true
+      }
+    ]
+  }
+}
+```
+
+6.2 Web Audio API AnalyserNode + 3D Audio-Reactive Particle Core (src/components/ParticleCore3D.tsx)
+1. Audio Analysis (`useAudioAnalyzer.ts`):
+   - Decode incoming base64 MP3 chunks (`TTS_AUDIO_CHUNK`) through a shared `AudioContext` connected to an `AnalyserNode` (`fftSize = 512`, `smoothingTimeConstant = 0.82`).
+   - On every animation frame (`useFrame`), call `analyser.getByteFrequencyData(freqArray)` and compute:
+     - `subBassEnergy` (bins 0..8): drives core radius expansion.
+     - `vocalMidEnergy` (bins 9..64): drives GLSL simplex noise turbulence along vertex normals.
+     - `highFreqEnergy` (bins 65..128): drives bloom intensity and orbital ring rotation speed.
+2. State-Driven Color Palette & Geometry (`ParticleCore3D.tsx`):
+   - `IDLE`: Cyan/Teal (`#00f0ff`), slow laminar rotation (6,000 Fibonacci sphere points + 2 concentric gyroscope rings).
+   - `LISTENING`: Electric Blue (`#0077ff`), inward centripetal particle attraction responding to microphone input energy.
+   - `THINKING`: Amber Gold (`#ffaa00`), rapid counter-rotating inner icosahedron wireframe and pulsing synaptic arcs.
+   - `EXECUTING_TOOL`: Emerald Green (`#00ff88`), structured hexagonal lattice shell locking around the core.
+   - `PRE_EXECUTION_CONFIRM`: Crimson/Amber alert pulse (`#ff3344`), awaiting confirmation.
+   - `SPEAKING`: Radiant Cyan-Gold gradient (`#00f0ff` -> `#ffcc33`), vertex displacement directly modulated by `vocalMidEnergy`.
+
+GLSL Vertex Shader for the Particle Core:
+```glsl
+uniform float uTime;
+uniform float uAudioBass;
+uniform float uAudioMid;
+uniform vec3 uPrimaryColor;
+varying float vDisplacement;
+
+// 3D Simplex-style trigonometric turbulence
+float turbulence(vec3 p) {
+  return sin(p.x * 4.0 + uTime * 2.5) * cos(p.y * 4.0 - uTime * 1.8) * sin(p.z * 4.0 + uTime * 2.1);
+}
+
+void main() {
+  vec3 dir = normalize(position);
+  float noise = turbulence(dir + uTime * 0.25);
+  float displacement = (uAudioBass * 0.35) + (noise * uAudioMid * 0.55);
+  vDisplacement = displacement;
+
+  vec3 newPosition = position + dir * displacement;
+  vec4 mvPosition = modelViewMatrix * vec4(newPosition, 1.0);
+  gl_PointSize = (3.5 + uAudioMid * 6.0) * (1.0 / -mvPosition.z);
+  gl_Position = projectionMatrix * mvPosition;
+}
+```
+
+6.3 Synchronized Live Captions (src/components/LiveCaptions.tsx)
+- As `TTS_WORD_BOUNDARY` messages arrive (`{ word, offset_ms, duration_ms }`), append them to a timeline queue synchronized against `audioContext.currentTime * 1000`.
+- Render the active sentence in a glassmorphic lower-third bar (`backdrop-blur-md bg-slate-950/75 border border-cyan-500/30`).
+- Highlight the currently spoken word with `text-cyan-300 drop-shadow-[0_0_8px_rgba(0,240,255,0.85)]` while spoken words stay `text-slate-100` and upcoming words remain `text-slate-400/70`.
+
+6.4 Dynamic Visual Explanation Canvas (src/components/VisualCanvas.tsx)
+When the WebSocket receives `VISUAL_CANVAS_UPDATE` from the LLM response's `hud_canvas` object, slide open the right-hand holographic drawer (`w-[540px] h-[720px]`) and render based on `mode`:
+- `mode === "MERMAID"`: Call `mermaid.render("hud-mermaid-svg", payload.mermaid_code)` with a custom dark cyberpunk theme (`primaryColor: "#06283D"`, `primaryBorderColor: "#00F0FF"`, `lineColor: "#00F0FF"`, ` primaryTextColor: "#E2F1FF"`).
+- `mode === "RECHARTS"`: Render a responsive `<ResponsiveContainer>` containing `<AreaChart>`, `<BarChart>`, or `<RadarChart>` using the JSON `payload.chart_data.data` and neon cyan/amber gradients.
+- `mode === "SVG_ANIMATION"`: Sanitize and mount `payload.svg_markup` with CSS keyframe stroke-dashoffset animations for real-time hardware/network topology diagrams.
+
+
+================================================================================
+7. PHASE 4: GOOGLE ANTIGRAVITY IDE BRIDGE & WINDOWS 11 AUTOSTART SERVICE
+================================================================================
+
+7.1 Shared MCP Configuration with Google Antigravity IDE
+Google Antigravity IDE supports MCP servers natively. Symlink or point Antigravity's MCP configuration file (`%APPDATA%\Antigravity\User\mcp_settings.json` or `C:\Users\fadij\.gemini\antigravity\mcp_config.json`) to the exact same `mcp_servers.json` used by JARVIS so both your IDE agent and your voice assistant share identical filesystem, WhatsApp, and Workspace tools.
+
+7.2 Custom Antigravity IDE MCP Server (backend/mcp_client/custom_servers/antigravity_mcp.py)
+This Python MCP server allows JARVIS to open projects in Antigravity IDE, inspect the latest terminal/build/extension logs, and dispatch coding tasks by voice:
+
+```python
+import os
+import glob
+import subprocess
+from pathlib import Path
+from mcp.server.fastmcp import FastMCP
+
+mcp = FastMCP("antigravity-ide")
+
+ANTIGRAVITY_BIN = os.getenv(
+    "ANTIGRAVITY_BIN_PATH",
+    r"C:\Users\fadij\AppData\Local\Programs\Antigravity\bin\antigravity.cmd"
+)
+ANTIGRAVITY_LOG_DIR = os.getenv(
+    "ANTIGRAVITY_LOG_DIR",
+    r"C:\Users\fadij\AppData\Roaming\Antigravity\logs"
+)
+ALLOWED_PROJECTS_ROOT = Path(r"C:\Users\fadij\Desktop\Projects").resolve()
+
+@mcp.tool()
+def antigravity_open_workspace(project_name_or_rel_path: str) -> dict:
+    """Open a project folder or workspace inside Google Antigravity IDE."""
+    target = (ALLOWED_PROJECTS_ROOT / project_name_or_rel_path).resolve()
+    if not str(target).startswith(str(ALLOWED_PROJECTS_ROOT)) or not target.exists():
+        return {"error": f"Workspace not found or outside allowlist: {target}"}
+    subprocess.Popen([ANTIGRAVITY_BIN, str(target)], shell=False)
+    return {"status": "OPENED_IN_ANTIGRAVITY", "workspace": str(target)}
+
+@mcp.tool()
+def antigravity_read_recent_logs(max_lines: int = 80) -> dict:
+    """Read the most recent terminal, window, and build logs from Google Antigravity IDE."""
+    log_files = sorted(
+        glob.glob(os.path.join(ANTIGRAVITY_LOG_DIR, "**", "*.log"), recursive=True),
+        key=os.path.getmtime,
+        reverse=True,
+    )
+    if not log_files:
+        return {"error": "No Antigravity log files found."}
+    latest_log = log_files[0]
+    with open(latest_log, "r", encoding="utf-8", errors="replace") as f:
+        lines = f.readlines()[-max_lines:]
+    return {"log_file": latest_log, "tail": "".join(lines)}
+
+@mcp.tool()
+def antigravity_dispatch_task(workspace_rel_path: str, task_description: str) -> dict:
+    """Write a structured .jarvis_task.md brief into the workspace and focus Antigravity IDE."""
+    target = (ALLOWED_PROJECTS_ROOT / workspace_rel_path).resolve()
+    if not str(target).startswith(str(ALLOWED_PROJECTS_ROOT)) or not target.exists():
+        return {"error": f"Invalid workspace path: {target}"}
+    task_file = target / ".jarvis_task.md"
+    task_file.write_text(f"# Dispatched by JARVIS Voice Command\n\n{task_description}\n", encoding="utf-8")
+    subprocess.Popen([ANTIGRAVITY_BIN, str(target), str(task_file)], shell=False)
+    return {"status": "TASK_DISPATCHED", "task_file": str(task_file)}
+
+if __name__ == "__main__":
+    mcp.run(transport="stdio")
+```
+
+7.3 Windows 11 Autostart Daemon (scripts/register_autostart.ps1)
+IMPORTANT WINDOWS 11 AUDIO SESSION REQUIREMENT:
+On Windows 11, a background service running in Session 0 (`LocalSystem` via NSSM) cannot reliably capture low-latency WASAPI microphone input or spawn a transparent desktop WebGL HUD in your interactive desktop session (Session 1).
+Therefore, register JARVIS as an Interactive Logon Scheduled Task with highest privileges via PowerShell (`scripts/register_autostart.ps1`) so it starts automatically on Windows sign-in with full access to your microphone, RTX 4060 CUDA context, and desktop overlay:
+
+```powershell
+$ProjectRoot = "C:\Users\fadij\Projects\jarvis-assistant"
+$StartScript = "$ProjectRoot\scripts\start_jarvis.bat"
+
+$Action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c `"$StartScript`"" -WorkingDirectory $ProjectRoot
+$Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+$Settings = New-ScheduledTaskSettingsSet `
+    -AllowStartIfOnBatteries `
+    -DontStopIfGoingOnBatteries `
+    -ExecutionTimeLimit ([TimeSpan]::Zero) `
+    -RestartCount 3 `
+    -RestartInterval (New-TimeSpan -Minutes 1)
+
+Register-ScheduledTask `
+    -TaskName "JarvisPersonalAssistant" `
+    -Action $Action `
+    -Trigger $Trigger `
+    -Settings $Settings `
+    -Description "Starts JARVIS FastAPI Orchestrator, WhatsApp MCP Bridge, and 3D HUD at user logon." `
+    -RunLevel Highest `
+    -Force
+```
+
+Contents of `scripts/start_jarvis.bat`:
+```bat
+@echo off
+cd /d "%~dp0.."
+
+:: 1. Ensure Ollama server is running with Flash Attention and single loaded model cap
+set OLLAMA_FLASH_ATTENTION=1
+set OLLAMA_MAX_LOADED_MODELS=1
+set OLLAMA_NUM_PARALLEL=1
+start "OllamaServe" /min cmd /c "ollama serve"
+
+:: 2. Start WhatsApp Go whatsmeow Bridge in background
+start "WhatsAppBridge" /min cmd /c "cd services\whatsapp-mcp\whatsapp-bridge && go run main.go"
+
+:: 3. Start FastAPI Orchestrator Daemon
+start "JarvisBackend" /min cmd /c ".venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8765"
+
+:: 4. Launch Tauri 3D HUD Overlay
+start "JarvisHUD" "%~dp0..\hud-frontend\src-tauri\target\release\jarvis-hud.exe"
+```
+
+
+================================================================================
+8. STEP-BY-STEP EXECUTION & VERIFICATION CHECKLIST (PHASES 1 -> 4)
+================================================================================
+
+Step 1 (Phase 1 - Core Voice Loop):
+1. Create `C:\Users\fadij\Projects\jarvis-assistant` and initialize `.venv` (using `uv venv .venv --python 3.11` or Python 3.13.7 with updated `requirements.txt`).
+2. Pull the local Ollama model: `ollama pull qwen2.5-coder:7b-instruct-q4_K_M`.
+3. Run a standalone test of `backend/audio/stt_whisper.py` speaking a mixed Egyptian Arabic + English sentence ("يا جارفيس افتح الفولدر بتاع البروجكت") and verify `nvidia-smi` shows ~1.55 GB VRAM usage for Python and `contains_arabic: True`.
+4. Start `uvicorn backend.main:app --port 8765`, say "Hey Jarvis", and confirm `en-GB-RyanNeural` replies aloud while printing word-boundary timestamps.
+
+Step 2 (Phase 2 - MCP Servers & Safety Gate):
+1. Authenticate `services/whatsapp-mcp/whatsapp-bridge` via QR code and verify `messages.db` is populated.
+2. Place `google_oauth_client.json` in `backend/credentials/` and run `workspace_mcp.py` once interactively to generate `google_token.json`.
+3. Create your Telegram bot via `@BotFather`, add `TELEGRAM_BOT_TOKEN` and `TELEGRAM_ALLOWED_CHAT_ID` to `.env`, and send a voice note in Egyptian Arabic from your phone to verify two-way voice transcription and response.
+4. Trigger a high-risk action ("Jarvis, send a WhatsApp message to X saying I'll be late") and verify execution pauses in `PRE_EXECUTION_CONFIRM` until you click Approve on Telegram or the HUD.
+
+Step 3 (Phase 3 - 3D HUD & Visual Canvas):
+1. Inside `hud-frontend/`, run `npm install` and `npm run tauri dev`.
+2. Verify the 3D particle core reacts at 60 FPS to `en-GB-RyanNeural` audio frequencies and transitions colors across `IDLE`, `LISTENING`, `THINKING`, and `SPEAKING`.
+3. Ask "Jarvis, explain the architecture of our MCP pipeline with a flowchart" and verify the HUD renders the live Mermaid.js diagram alongside synchronized British English subtitles.
+
+Step 4 (Phase 4 - Antigravity Bridge & Autostart):
+1. Test `"Jarvis, open my current project in Antigravity and check the latest build logs"` to verify `antigravity_mcp.py`.
+2. Build the production HUD binary (`npm run tauri build`) and execute `powershell -ExecutionPolicy Bypass -File scripts/register_autostart.ps1`.
+================================================================================
