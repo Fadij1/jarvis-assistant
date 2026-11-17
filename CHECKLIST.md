@@ -58,40 +58,40 @@ Target Platform: **Windows 11** | **NVIDIA GeForce RTX 4060 Laptop GPU (8.0 GB V
 ## Phase 1 — Voice, Language & Wake-Word Pipeline + FastAPI Orchestrator
 
 ### 1.1 Configuration (`backend/config.py`) & State Machine (`backend/state_machine.py`)
-- [ ] Implement `Settings(BaseSettings)` in `backend/config.py`:
-  - [ ] Configure `model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")`
-  - [ ] Define typed fields and defaults for all `.env` keys (`list[str]` JSON parsing for `ALLOWLISTED_FOLDERS` and `HIGH_RISK_TOOLS`, `int` for `TELEGRAM_ALLOWED_CHAT_ID`, `Path` resolution for credential/Antigravity paths)
-  - [ ] Add startup path validation & singleton `get_settings()` accessor
-- [ ] Implement `backend/state_machine.py`:
-  - [ ] Define `AssistantState(str, Enum)` with all 6 states: `IDLE`, `LISTENING`, `THINKING`, `EXECUTING_TOOL`, `PRE_EXECUTION_CONFIRM`, `SPEAKING`
-  - [ ] Define valid transition table (`IDLE <-> LISTENING -> THINKING -> EXECUTING_TOOL / PRE_EXECUTION_CONFIRM -> SPEAKING -> IDLE`, plus barge-in `SPEAKING -> LISTENING`)
-  - [ ] Implement standardized WebSocket JSON envelope builder: `{"event": <EventType>, "state": <AssistantState>, "timestamp": <float>, "payload": <dict>}`
-  - [ ] Define event type constants/enum: `STATE_CHANGE`, `TRANSCRIPT_PARTIAL`, `TRANSCRIPT_FINAL`, `TTS_AUDIO_CHUNK`, `TTS_WORD_BOUNDARY`, `TTS_STREAM_END`, `VISUAL_CANVAS_UPDATE`, `CONFIRMATION_REQUIRED`, `TOOL_STATUS`, `SYSTEM_METRICS`, `ANTIGRAVITY_REPORT`
-  - [ ] Implement async subscriber registry + `transition_to(new_state, payload)` and `emit_event(event, payload)` guarded by `asyncio.Lock`
+- [x] Implement `Settings(BaseSettings)` in `backend/config.py`:
+  - [x] Configure `model_config = SettingsConfigDict(env_file=REPO_ROOT / ".env", env_file_encoding="utf-8", extra="ignore")`
+  - [x] Define typed fields and defaults for all `.env` keys (`list[Path]`/`list[str]` `NoDecode` parsing for `ALLOWLISTED_FOLDERS` and `HIGH_RISK_TOOLS`, `int | None` for `TELEGRAM_ALLOWED_CHAT_ID`, `Path` resolution, `repr=False` + `safe_summary()` secret masking)
+  - [x] Add startup path validation (`validate_startup_paths()`) & singleton `get_settings()` accessor
+- [x] Implement `backend/state_machine.py`:
+  - [x] Define `AssistantState(str, Enum)` with all 6 states: `IDLE`, `LISTENING`, `THINKING`, `EXECUTING_TOOL`, `PRE_EXECUTION_CONFIRM`, `SPEAKING`
+  - [x] Define valid transition table (`IDLE <-> LISTENING -> THINKING -> EXECUTING_TOOL / PRE_EXECUTION_CONFIRM -> SPEAKING -> IDLE`, `IDLE -> THINKING` for text/Telegram, plus barge-in `SPEAKING -> LISTENING`)
+  - [x] Implement standardized WebSocket JSON envelope builder (`StateEventEnvelope`): `{"event": <EventType>, "state": <AssistantState>, "timestamp": <float>, "payload": <dict>}`
+  - [x] Define event type constants/enum: `STATE_CHANGE`, `TRANSCRIPT_PARTIAL`, `TRANSCRIPT_FINAL`, `TTS_AUDIO_CHUNK`, `TTS_WORD_BOUNDARY`, `TTS_STREAM_END`, `VISUAL_CANVAS_UPDATE`, `CONFIRMATION_REQUIRED`, `TOOL_STATUS`, `SYSTEM_METRICS`, `ANTIGRAVITY_REPORT`
+  - [x] Implement async subscriber registry + `transition_to(new_state, payload)` and `emit_event(event, payload)` guarded by `asyncio.Lock` + `reset_to_idle()`
 
 ### 1.2 Microphone Capture (`backend/audio/mic_stream.py`) & Wake-Word / VAD (`backend/audio/wake_word.py`)
-- [ ] Implement `backend/audio/mic_stream.py`:
-  - [ ] Configure `sounddevice.InputStream` at `samplerate=16000`, `channels=1`, `dtype="int16"`, `blocksize=1280` (80 ms chunks)
-  - [ ] Implement bounded ring buffer (`collections.deque`) and non-blocking callback pushing chunks safely to processing loop
-  - [ ] Support explicit input device selection/enumeration and automatic stream recovery if Windows audio endpoint/Bluetooth headset changes
-  - [ ] Implement software mic-mute flag (drops/zeros input frames without closing stream)
-  - [ ] Compute per-chunk RMS energy (`0.0–1.0`) for HUD `LISTENING` state reactivity
-- [ ] Implement `WakeWordAndVADEngine` in `backend/audio/wake_word.py`:
-  - [ ] Download/cache `hey_jarvis_v0.1` openWakeWord ONNX model via `openwakeword.utils.download_models(...)`
-  - [ ] Initialize `WakeWordModel(wakeword_models=[settings.WAKE_WORD_MODEL], inference_framework="onnx")` strictly on CPU
-  - [ ] Load `Silero VAD` ONNX model via `onnxruntime.InferenceSession` with `providers=["CPUExecutionProvider"]` and maintain recurrent hidden state `(h, c)` across frames
-  - [ ] Implement 1.0 s pre-roll buffer: `collections.deque(maxlen=12)` (`12 * 1280 = 15,360` samples)
-  - [ ] Implement `process_pcm16_chunk(pcm_int16: np.ndarray, vad_prob: float)` with wake gating (`score >= 0.55` and `vad_prob >= 0.35`), silence hangover (`850 ms`), and max duration cap (`25 s`)
-  - [ ] Implement `trigger_manual_listen()` (HUD `Alt+Space` / push-to-talk) and barge-in / echo suppression during `SPEAKING`
+- [x] Implement `backend/audio/mic_stream.py`:
+  - [x] Configure `sounddevice.InputStream` at `samplerate=16000`, `channels=1`, `dtype="int16"`, `blocksize=1280` (80 ms chunks) with `44.1 / 48 kHz -> 16 kHz` `resample_poly` fallback
+  - [x] Implement bounded ring buffer (`collections.deque`) and non-blocking callback pushing chunks safely to processing loop
+  - [x] Listen on any available working input device (default system input first, falling back across all available input endpoints) + `recover_if_needed()` for Windows audio endpoint/Bluetooth changes
+  - [x] Implement software mic-mute flag (`set_muted` / `toggle_mute`, drops input frames without closing stream)
+  - [x] Compute per-chunk RMS energy (`0.0–1.0`) for HUD `LISTENING` state reactivity
+- [x] Implement `WakeWordAndVADEngine` in `backend/audio/wake_word.py`:
+  - [x] Download/cache `hey_jarvis_v0.1` openWakeWord ONNX model via `openwakeword.utils.download_models(...)` when missing
+  - [x] Initialize `WakeWordModel(wakeword_models=[settings.WAKE_WORD_MODEL], inference_framework="onnx")` strictly on CPU
+  - [x] Load `Silero VAD` ONNX model (`openwakeword.vad.VAD` on `CPUExecutionProvider`) maintaining recurrent hidden state `(h, c)` across frames
+  - [x] Implement 1.0 s pre-roll buffer: `collections.deque(maxlen=12)` (`12 * 1280 = 15,360` samples)
+  - [x] Implement `process_pcm16_chunk(pcm_int16: np.ndarray, vad_prob: float | None = None)` with wake gating (`score >= threshold` and `vad_prob >= 0.35`), silence hangover (`850 ms`), and max duration cap (`25 s`)
+  - [x] Implement `trigger_manual_listen()`, `cancel_utterance()`, and `SPEAKING`-state elevated barge-in threshold + `400 ms` echo cooldown
 
 ### 1.3 Bilingual Code-Switched STT (`backend/audio/stt_whisper.py`)
-- [ ] Implement Windows CUDA DLL discovery at module load (`nvidia/cublas/bin`, `nvidia/cudnn/bin` via `os.add_dll_directory` and `PATH`)
-- [ ] Implement `BilingualWhisperSTT` in `backend/audio/stt_whisper.py`:
-  - [ ] Configure `BILINGUAL_INITIAL_PROMPT` conditioning Egyptian Arabic + English technical terms
-  - [ ] Instantiate `WhisperModel(settings.WHISPER_MODEL_SIZE, device="cuda", compute_type="int8_float16", cpu_threads=4, num_workers=1)`
-  - [ ] Implement `transcribe_pcm16(pcm_int16: np.ndarray) -> dict` normalizing `int16` `/ 32768.0`, running `language=None`, `vad_filter=True`, silence-artifact filtering, and Arabic Unicode detection (`\u0600`–`\u06FF`)
-  - [ ] Add `transcribe_audio_bytes()` helper for Telegram `.ogg` → 16 kHz PCM conversion via `ffmpeg`
-  - [ ] Run standalone benchmark speaking `"يا جارفيس افتح الفولدر بتاع البروجكت"` and confirm `contains_arabic: True` + `~1.55 GB` VRAM via `nvidia-smi`
+- [x] Implement Windows CUDA DLL discovery at module load (`nvidia/cublas/bin`, `nvidia/cudnn/bin` via `os.add_dll_directory` and `PATH`) + single-GPU `CUDA_VISIBLE_DEVICES` guard
+- [x] Implement `BilingualWhisperSTT` in `backend/audio/stt_whisper.py`:
+  - [x] Configure `BILINGUAL_INITIAL_PROMPT` conditioning Egyptian Arabic + English technical terms
+  - [x] Instantiate `WhisperModel(settings.WHISPER_MODEL_SIZE, device="cuda", compute_type="int8_float16", cpu_threads=4, num_workers=1)`
+  - [x] Implement `transcribe_pcm16(pcm_int16: np.ndarray) -> dict` normalizing `int16` `/ 32768.0`, running `language=None`, `multilingual=True`, `vad_filter=True`, silence-artifact filtering, and Arabic Unicode detection (`\u0600`–`\u06FF`)
+  - [x] Add `transcribe_audio_bytes()` helper for Telegram `.ogg` → 16 kHz PCM conversion via `ffmpeg`
+  - [x] Run standalone live mic benchmark speaking `"يا جارفيس افتح الفولدر بتاع البروجكت"` (`scripts/test_stt_live.py`) and confirm `contains_arabic: True` + VRAM via `pynvml`/`nvidia-smi` (`+1107 MiB` delta, `1563 MiB` total)
 
 ### 1.4 British English Streaming TTS (`backend/audio/tts_engine.py`)
 - [ ] Implement `JarvisTTSEngine` in `backend/audio/tts_engine.py`:

@@ -81,6 +81,8 @@ if (-not (Test-Path $VenvPython)) {
 Write-Host "`n[3/6] Installing Python dependencies & CUDA 12 DLLs into .venv..." -ForegroundColor Yellow
 & $VenvPython -m pip install --upgrade pip
 & $VenvPython -m pip install -r (Join-Path $RepoRoot "backend\requirements.txt") nvidia-cublas-cu12 "nvidia-cudnn-cu12==9.*"
+$PthFile = Join-Path $RepoRoot ".venv\Lib\site-packages\jarvis_workspace.pth"
+Set-Content -Path $PthFile -Value $RepoRoot -Encoding ASCII
 
 # 4. CUDA DLL path verification inside .venv
 Write-Host "`n[4/6] Verifying CUDA 12 Windows DLLs inside .venv..." -ForegroundColor Yellow

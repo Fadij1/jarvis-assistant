@@ -1,11 +1,186 @@
-"""CPU wake-word detection (openWakeWord) and Silero VAD utterance segmentation.
+"""CPU wake-word detection (openWakeWord) and Silero VAD utterance segmentation."""
 
-TODO: Implement WakeWordAndVADEngine on ONNX Runtime CPUExecutionProvider.
-"""
+from __future__ import annotations
+
+import asyncio
+import collections
+import inspect
+import logging
+import time
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from backend.config import Settings
+
+logger = logging.getLogger(__name__)
+
+WakeCallback = Callable[[float], Awaitable[None] | None]
+UtteranceCallback = Callable[[np.ndarray], Awaitable[None] | None]
 
 
 class WakeWordAndVADEngine:
-    """Detects wake word and segments active speech utterances."""
+    """Detects wake word on CPU ONNX Runtime and segments speech via Silero VAD."""
 
-    def process_pcm16_chunk(self, pcm_int16, vad_prob: float) -> None:
-        raise NotImplementedError("TODO: Implement WakeWordAndVADEngine.process_pcm16_chunk")
+    def __init__(
+        self,
+        settings: Settings,
+        on_wake_detected: WakeCallback,
+        on_utterance_ready: UtteranceCallback,
+        loop: asyncio.AbstractEventLoop | None = None,
+        *,
+        wake_model: Any | None = None,
+        vad_model: Any | None = None,
+        barge_in_cooldown_sec: float = 0.4,
+    ) -> None:
+        self.settings = settings
+        self.on_wake_detected = on_wake_detected
+        self.on_utterance_ready = on_utterance_ready
+        self.loop = loop
+        self.barge_in_cooldown_sec = barge_in_cooldown_sec
+
+        if wake_model is not None:
+            self.oww = wake_model
+        else:
+            import openwakeword
+            import openwakeword.utils
+            from openwakeword.model import Model as WakeWordModel
+
+            models_dir = Path(openwakeword.__file__).resolve().parent / "resources" / "models"
+            target_onnx = models_dir / f"{settings.WAKE_WORD_MODEL}.onnx"
+            if not target_onnx.is_file():
+                openwakeword.utils.download_models(model_names=[settings.WAKE_WORD_MODEL])
+
+            self.oww = WakeWordModel(
+                wakeword_models=[settings.WAKE_WORD_MODEL],
+                inference_framework="onnx",
+            )
+
+        if vad_model is not None:
+            self.vad = vad_model
+        else:
+            from openwakeword.vad import VAD
+
+            self.vad = VAD(n_threads=1)
+
+        # ~1.0 second pre-roll buffer (12 chunks x 80 ms @ 16 kHz = 0.96 s)
+        self.preroll_buffer: collections.deque[np.ndarray] = collections.deque(maxlen=12)
+        self.active_utterance: list[np.ndarray] = []
+        self.is_capturing_utterance = False
+        self.silence_ms = 0.0
+
+        self._is_speaking = False
+        self._speaking_ended_at = 0.0
+        self._last_wake_score = 0.0
+
+    @property
+    def effective_wake_threshold(self) -> float:
+        """Return elevated wake threshold during TTS playback + cooldown to block echo self-triggers."""
+        in_cooldown = (
+            self._speaking_ended_at > 0.0
+            and (time.monotonic() - self._speaking_ended_at) < self.barge_in_cooldown_sec
+        )
+        if self._is_speaking or in_cooldown:
+            return max(self.settings.WAKE_WORD_THRESHOLD + 0.15, 0.70)
+        return self.settings.WAKE_WORD_THRESHOLD
+
+    def set_speaking(self, is_speaking: bool) -> None:
+        """Notify engine whether TTS audio is actively playing on speakers."""
+        was_speaking = self._is_speaking
+        self._is_speaking = bool(is_speaking)
+        if was_speaking and not self._is_speaking:
+            self._speaking_ended_at = time.monotonic()
+
+    def trigger_manual_listen(self) -> None:
+        """Start capturing an utterance immediately (for HUD Alt+Space or push-to-talk)."""
+        if self.is_capturing_utterance:
+            return
+        self.is_capturing_utterance = True
+        self.silence_ms = 0.0
+        self.active_utterance = list(self.preroll_buffer)
+        self.oww.reset()
+
+    def cancel_utterance(self) -> None:
+        """Abort the current utterance capture without emitting on_utterance_ready."""
+        self.is_capturing_utterance = False
+        self.silence_ms = 0.0
+        self.active_utterance = []
+        self.oww.reset()
+        if hasattr(self.vad, "reset_states"):
+            self.vad.reset_states()
+
+    def predict_vad_prob(self, pcm_int16: np.ndarray) -> float:
+        """Run Silero VAD on an int16 PCM chunk and return speech probability in [0.0, 1.0]."""
+        n_samples = len(pcm_int16)
+        frame_size = 640 if n_samples % 640 == 0 else (320 if n_samples % 320 == 0 else n_samples)
+        return float(self.vad.predict(pcm_int16, frame_size=frame_size))
+
+    def process_pcm16_chunk(self, pcm_int16: np.ndarray, vad_prob: float | None = None) -> float:
+        """Process one 16 kHz mono int16 chunk through wake-word and VAD segmentation."""
+        pcm = np.asarray(pcm_int16, dtype=np.int16).reshape(-1)
+        if pcm.size == 0:
+            return 0.0
+
+        prob = self.predict_vad_prob(pcm) if vad_prob is None else float(vad_prob)
+
+        if not self.is_capturing_utterance:
+            self.preroll_buffer.append(pcm.copy())
+            raw_prediction = self.oww.predict(pcm)
+            prediction = raw_prediction[0] if isinstance(raw_prediction, tuple) else raw_prediction
+            score = float(prediction.get(self.settings.WAKE_WORD_MODEL, 0.0))
+            self._last_wake_score = score
+
+            if score >= self.effective_wake_threshold and prob >= 0.35:
+                self.is_capturing_utterance = True
+                self.silence_ms = 0.0
+                self.active_utterance = list(self.preroll_buffer)
+                self.oww.reset()
+                self._dispatch_callback(self.on_wake_detected, score)
+            return score
+
+        self.active_utterance.append(pcm.copy())
+        chunk_duration_ms = (len(pcm) / self.settings.MIC_SAMPLE_RATE) * 1000.0
+        if prob < self.settings.VAD_SPEECH_THRESHOLD:
+            self.silence_ms += chunk_duration_ms
+        else:
+            self.silence_ms = 0.0
+
+        total_samples = sum(len(chunk) for chunk in self.active_utterance)
+        total_seconds = total_samples / self.settings.MIC_SAMPLE_RATE
+        if (
+            self.silence_ms >= self.settings.VAD_SILENCE_DURATION_MS
+            or total_seconds >= self.settings.MAX_UTTERANCE_SECONDS
+        ):
+            full_pcm = np.concatenate(self.active_utterance, axis=0)
+            self.is_capturing_utterance = False
+            self.silence_ms = 0.0
+            self.active_utterance = []
+            self.oww.reset()
+            if hasattr(self.vad, "reset_states"):
+                self.vad.reset_states()
+            self._dispatch_callback(self.on_utterance_ready, full_pcm)
+
+        return self._last_wake_score
+
+    def _dispatch_callback(self, callback: Callable[..., Any], arg: Any) -> None:
+        if inspect.iscoroutinefunction(callback):
+            if self.loop is None:
+                raise RuntimeError("Async callback requires an event loop in WakeWordAndVADEngine.")
+            asyncio.run_coroutine_threadsafe(callback(arg), self.loop)
+            return
+
+        result = callback(arg)
+        if inspect.iscoroutine(result):
+            if self.loop is None:
+                raise RuntimeError("Coroutine callback requires an event loop in WakeWordAndVADEngine.")
+            asyncio.run_coroutine_threadsafe(result, self.loop)
+        elif inspect.isawaitable(result):
+            if self.loop is None:
+                raise RuntimeError("Awaitable callback requires an event loop in WakeWordAndVADEngine.")
+
+            async def _await_result(awaitable: Awaitable[Any]) -> Any:
+                return await awaitable
+
+            asyncio.run_coroutine_threadsafe(_await_result(result), self.loop)
