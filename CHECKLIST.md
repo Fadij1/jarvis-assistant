@@ -1,6 +1,6 @@
 # J.A.R.V.I.S. Personal AI Assistant — End-to-End Implementation Checklist (A–Z)
 
-Master task checklist derived from [`jarvis_implementation_plan.txt`](./jarvis_implementation_plan.txt) for building **J.A.R.V.I.S.** on Windows 11 (NVIDIA RTX 4060 Laptop GPU, 8 GB VRAM).
+Master task checklist derived from [`jarvis_implementation_plan.txt`](./jarvis_implementation_plan.txt) (plus production hardening, memory, testing, observability, and security) for building **J.A.R.V.I.S.** on Windows 11 (NVIDIA RTX 4060 Laptop GPU, 8 GB VRAM).
 
 > **Workflow Rule:** Whenever a task or subtask is completed, mark it `[x]` in this file, commit the update, and push to [`Fadij1/jarvis-assistant`](https://github.com/Fadij1/jarvis-assistant.git).
 
@@ -32,6 +32,7 @@ Master task checklist derived from [`jarvis_implementation_plan.txt`](./jarvis_i
 - [ ] Provision allowlisted workspace directories (`C:/Users/fadij/Desktop/JarvisWorkspace`, `C:/Users/fadij/Desktop/Projects`, `C:/Users/fadij/Documents/JarvisNotes`)
 - [ ] Populate `.env` with real secrets (`GEMINI_API_KEY`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_CHAT_ID`) and verify `.env` stays untracked by Git
 - [ ] Implement `scripts/setup_windows.ps1` to automate repeatable Windows dependency & model setup
+- [ ] Create preflight diagnostic script (`scripts/doctor.py`) to verify GPU/CUDA DLLs, `ffmpeg`, Go/MinGW, Ollama models, mic input device access, and required `.env` keys
 
 ---
 
@@ -47,14 +48,14 @@ Master task checklist derived from [`jarvis_implementation_plan.txt`](./jarvis_i
 - [ ] Implement `backend/state_machine.py`:
   - [ ] Enforce valid transitions across `IDLE`, `LISTENING`, `THINKING`, `EXECUTING_TOOL`, `PRE_EXECUTION_CONFIRM`, and `SPEAKING`
   - [ ] Define standardized WebSocket event envelope builder (`event`, `state`, `timestamp`, `payload`)
-  - [ ] Support all event types (`STATE_CHANGE`, `TRANSCRIPT_PARTIAL`, `TRANSCRIPT_FINAL`, `TTS_AUDIO_CHUNK`, `TTS_WORD_BOUNDARY`, `VISUAL_CANVAS_UPDATE`, `CONFIRMATION_REQUIRED`, `TOOL_STATUS`, `SYSTEM_METRICS`)
+  - [ ] Support all event types (`STATE_CHANGE`, `TRANSCRIPT_PARTIAL`, `TRANSCRIPT_FINAL`, `TTS_AUDIO_CHUNK`, `TTS_WORD_BOUNDARY`, `TTS_STREAM_END`, `VISUAL_CANVAS_UPDATE`, `CONFIRMATION_REQUIRED`, `TOOL_STATUS`, `SYSTEM_METRICS`)
   - [ ] Add thread-safe/async listener subscription & broadcast hooks for HUD WebSocket and Telegram bridge
-  - [ ] Write unit tests for valid/invalid state transitions and envelope serialization
 
 ### 1.2 Audio Capture, CPU Wake-Word & Silero VAD
 - [ ] Implement `backend/audio/mic_stream.py`:
   - [ ] Open non-blocking `sounddevice.InputStream` at 16 kHz mono (`int16`, 1280-sample chunks / 80 ms)
-  - [ ] Implement bounded ring buffer and clean async start/stop lifecycle + device selection fallback
+  - [ ] Support configurable input device selection + graceful fallback/recovery when Windows default mic or Bluetooth headset changes
+  - [ ] Implement bounded ring buffer, clean async start/stop lifecycle, and software mic-mute state
   - [ ] Expose audio input RMS/energy callback for `LISTENING` state HUD reactivity
 - [ ] Implement `backend/audio/wake_word.py`:
   - [ ] Download/cache `hey_jarvis_v0.1` openWakeWord ONNX model on startup
@@ -63,6 +64,7 @@ Master task checklist derived from [`jarvis_implementation_plan.txt`](./jarvis_i
   - [ ] Implement 1.0 s pre-roll deque (`maxlen=12`), wake-word + VAD gating (`score >= threshold` and `vad_prob >= 0.35`)
   - [ ] Implement utterance capture loop with silence hangover (`VAD_SILENCE_DURATION_MS`) and max duration cap (`MAX_UTTERANCE_SECONDS`)
   - [ ] Support manual trigger (HUD `Alt+Space` hotkey / push-to-talk) and barge-in interruption during `SPEAKING`
+  - [ ] Add echo/self-trigger suppression during `SPEAKING` (elevated barge-in threshold or cooldown so speaker playback does not falsely re-trigger JARVIS)
   - [ ] Add standalone mic + wake-word + VAD verification test
 
 ### 1.3 Bilingual Egyptian Arabic + English STT (`faster-whisper`)
@@ -71,6 +73,7 @@ Master task checklist derived from [`jarvis_implementation_plan.txt`](./jarvis_i
   - [ ] Initialize `WhisperModel` (`deepdml/faster-whisper-large-v3-turbo-ct2`, `device="cuda"`, `compute_type="int8_float16"`, `cpu_threads=4`, `num_workers=1`)
   - [ ] Configure `BILINGUAL_INITIAL_PROMPT` for Masri + English code-switching vocabulary
   - [ ] Implement `transcribe_pcm16()` with `language=None`, `beam_size`, `vad_filter=True`, and `condition_on_previous_text=False`
+  - [ ] Filter empty/hallucinated Whisper silence artifacts (e.g. blank audio or repeated filler phrases)
   - [ ] Return structured metadata (`text`, `detected_language`, `language_probability`, `contains_arabic`)
   - [ ] Run standalone benchmark with mixed Egyptian Arabic + English utterance and confirm ~1.55 GB VRAM footprint via `nvidia-smi`
 
@@ -78,34 +81,41 @@ Master task checklist derived from [`jarvis_implementation_plan.txt`](./jarvis_i
 - [ ] Implement `backend/audio/tts_engine.py`:
   - [ ] Implement primary `edge-tts` streaming using `en-GB-RyanNeural` (`rate`, `pitch`)
   - [ ] Emit base64-encoded `TTS_AUDIO_CHUNK` (`mp3`) and converted `TTS_WORD_BOUNDARY` (`offset_ms`, `duration_ms`) events in real time, followed by `TTS_STREAM_END`
-  - [ ] Implement offline fallback synthesis via `kokoro-onnx` (`bm_george` voice) when network/Edge TTS fails
+  - [ ] Implement automatic offline fallback synthesis via `kokoro-onnx` (`bm_george` voice) when network/Edge TTS is unavailable
   - [ ] Add cancellation/barge-in hook to abort in-flight TTS streaming immediately on wake word or user interrupt
   - [ ] Add helper to render `.ogg`/Opus audio buffer for Telegram `send_voice` replies
+  - [ ] Add optional subtle UI feedback chimes (wake detected, confirmation required, tool error)
 
-### 1.5 Hybrid LLM Brain, Prompts, VRAM Guard & Safety Gate
+### 1.5 Hybrid LLM Brain, Prompts, Memory, VRAM Guard & Safety Gate
 - [ ] Implement `backend/brain/prompts.py`:
   - [ ] Finalize `JARVIS_SYSTEM_PROMPT` (Egyptian Arabic comprehension + concise British English persona + no markdown/code in `spoken_response`)
   - [ ] Define Pydantic models for structured LLM output (`spoken_response` and `hud_canvas` with `NONE`, `MERMAID`, `RECHARTS`, `SVG_ANIMATION`, `CODE_DIFF`)
-  - [ ] Add JSON extraction/repair helper for models returning wrapped markdown JSON
+  - [ ] Add robust JSON extraction/repair helper for models returning fenced or slightly malformed JSON
 - [ ] Implement `backend/brain/vram_guard.py`:
   - [ ] Initialize `pynvml` for GPU index 0 and expose total/used/free VRAM telemetry in MB
   - [ ] Implement background polling loop (every 3 seconds) emitting `SYSTEM_METRICS` over WebSocket
-  - [ ] Detect low VRAM (`free_mb < VRAM_MIN_FREE_MB`) or heavy foreground GPU processes and trigger Ollama `keep_alive=0` unload
+  - [ ] Implement Windows foreground fullscreen DX12/Vulkan process detection (via Win32 API / `psutil`)
+  - [ ] Trigger Ollama `keep_alive=0` model unload immediately when `free_mb < VRAM_MIN_FREE_MB` or heavy fullscreen GPU workload is active
 - [ ] Implement `backend/brain/safety_gate.py`:
   - [ ] Implement `requires_confirmation(tool_name)` against `HIGH_RISK_TOOLS`
   - [ ] Implement `request_approval()` creating a tracked `asyncio.Future`, broadcasting `CONFIRMATION_REQUIRED` to HUD and Telegram, and enforcing `CONFIRMATION_TIMEOUT_SECONDS`
-  - [ ] Implement `resolve(request_id, approved)` for dual HUD/Telegram resolution
+  - [ ] Implement `resolve(request_id, approved)` for dual HUD/Telegram resolution (idempotent if clicked in both places)
+- [ ] Implement conversation memory & context budgeting (in `backend/brain/router.py` or `backend/brain/memory.py`):
+  - [ ] Maintain unified short-term sliding-window conversation history across Desktop HUD & Telegram turns
+  - [ ] Enforce 8,192-token context budget when routing to local Ollama (`qwen2.5-coder:7b-instruct-q4_K_M`)
+  - [ ] Add optional SQLite/JSON session persistence across restarts + "clear memory" / "new session" voice & HUD command
 - [ ] Implement `backend/brain/router.py`:
   - [ ] Initialize `ollama.AsyncClient` and `google.genai.Client`
-  - [ ] Implement deterministic routing logic (`GEMINI_FLASH` for Arabic / low VRAM, `GEMINI_PRO` for architecture/design/diagrams, `OLLAMA_LOCAL` for fast English tool execution, plus offline Ollama fallback)
-  - [ ] Implement multi-turn tool-calling execution loop binding MCP tools for both Ollama and Gemini `types.Tool` declarations
+  - [ ] Implement deterministic routing logic (`GEMINI_FLASH` for Arabic / low VRAM, `GEMINI_PRO` for architecture/design/diagrams, `OLLAMA_LOCAL` for fast English tool execution)
+  - [ ] Implement network/API failure detection with seamless fallback to local Ollama
+  - [ ] Implement multi-turn tool-calling execution loop (with max iteration cap) binding MCP tools for both Ollama and Gemini `types.Tool` declarations
   - [ ] Parse final response into `spoken_response` + `hud_canvas` payload and dispatch `VISUAL_CANVAS_UPDATE` when active
 
 ### 1.6 FastAPI Orchestrator & WebSocket Hub
 - [ ] Implement `backend/main.py`:
   - [ ] Configure FastAPI `lifespan` manager to initialize settings, state machine, VRAM guard, MCP pool, STT, TTS, router, wake-word/mic pipeline, and Telegram bot cleanly
-  - [ ] Implement `/health` and `/api/status` REST endpoints
-  - [ ] Implement `/ws/hud` WebSocket hub supporting multiple clients, inbound HUD commands (manual listen trigger, push-to-talk audio, confirmation `approve`/`reject`, barge-in stop, text prompt), and outbound event broadcasts
+  - [ ] Implement `/health`, `/api/status`, and `/api/mute` REST endpoints
+  - [ ] Implement `/ws/hud` WebSocket hub supporting multiple clients, inbound HUD commands (manual listen trigger, push-to-talk audio, confirmation `approve`/`reject`, barge-in stop, mic mute toggle, text prompt), and outbound event broadcasts
   - [ ] Wire end-to-end voice loop: Wake Word / Hotkey → `LISTENING` → `THINKING` (STT + LLM) → `EXECUTING_TOOL` / `PRE_EXECUTION_CONFIRM` → `SPEAKING` (TTS + Canvas) → `IDLE`
   - [ ] Verify Phase 1 end-to-end by launching `uvicorn backend.main:app --port 8765`, speaking `"Hey Jarvis"`, and confirming `en-GB-RyanNeural` response + word timestamps
 
@@ -118,6 +128,7 @@ Master task checklist derived from [`jarvis_implementation_plan.txt`](./jarvis_i
   - [ ] Read `mcp_servers.json` and spawn configured servers via `AsyncExitStack` + `stdio_client` + `ClientSession`
   - [ ] Handle resilient per-server startup errors (log warning if an external server like WhatsApp isn't ready without crashing the whole orchestrator)
   - [ ] Aggregate tool schemas into unified registries for both Ollama function-calling and Gemini function declarations
+  - [ ] Enforce per-tool execution timeouts and automatic health-check / reconnect if a stdio MCP subprocess crashes
   - [ ] Intercept `call_tool()` through `PreExecutionSafetyGate` and transition state to `PRE_EXECUTION_CONFIRM` / `EXECUTING_TOOL`
   - [ ] Emit `TOOL_STATUS` WebSocket events before/after tool execution and cleanly close `AsyncExitStack` on shutdown
 
@@ -135,7 +146,7 @@ Master task checklist derived from [`jarvis_implementation_plan.txt`](./jarvis_i
 ### 2.4 Google Workspace MCP Server (Gmail & Calendar)
 - [ ] Create Google Cloud OAuth 2.0 Desktop App credentials and place `google_oauth_client.json` in `backend/credentials/`
 - [ ] Implement `backend/mcp_client/custom_servers/workspace_mcp.py`:
-  - [ ] Add interactive OAuth 2.0 token bootstrap/refresh flow (`gmail.readonly`, `gmail.compose`, `calendar.events`) saving to `GOOGLE_TOKEN_PATH`
+  - [ ] Add interactive OAuth 2.0 token bootstrap & automatic refresh flow (`gmail.readonly`, `gmail.compose`, `calendar.events`) saving to `GOOGLE_TOKEN_PATH`
   - [ ] Implement `summarize_unread_emails` tool
   - [ ] Implement `create_gmail_draft` tool
   - [ ] Implement `send_email` / `reply_email` tools (mapped to `HIGH_RISK_TOOLS` for safety gate confirmation)
@@ -146,6 +157,7 @@ Master task checklist derived from [`jarvis_implementation_plan.txt`](./jarvis_i
 - [ ] Implement `backend/bridges/telegram_bot.py`:
   - [ ] Build async `python-telegram-bot` v21+ `Application` running inside FastAPI's event loop (`initialize`, `start`, `updater.start_polling`, clean shutdown)
   - [ ] Enforce strict `update.effective_chat.id == settings.TELEGRAM_ALLOWED_CHAT_ID` security filter on all handlers
+  - [ ] Support slash commands (`/status`, `/vram`, `/mute`, `/unmute`, `/reset`)
   - [ ] Handle incoming text messages → `HybridBrainRouter` → reply with text summary
   - [ ] Handle incoming voice notes (`.ogg`) → `ffmpeg` 16 kHz mono PCM conversion → `BilingualWhisperSTT` → `HybridBrainRouter` → reply with text + `en-GB-RyanNeural` `.ogg` voice note (`bot.send_voice`)
   - [ ] Send `InlineKeyboardMarkup` (`Approve Execution` / `Reject`) on `PRE_EXECUTION_CONFIRM` and handle `CallbackQueryHandler` (`confirm:{req_id}:yes` / `confirm:{req_id}:no`) to resolve `safety_gate`
@@ -156,7 +168,8 @@ Master task checklist derived from [`jarvis_implementation_plan.txt`](./jarvis_i
 ## Phase 3 — Ultra-Futuristic 3D HUD & Visual Explanation Engine
 
 ### 3.1 Frontend Base Configuration (`hud-frontend/`)
-- [ ] Run `npm install` in `hud-frontend/` and add any missing toolchain files (`postcss.config.mjs`, `src/app/globals.css`, ESLint config if using `next lint`)
+- [ ] Run `npm install` in `hud-frontend/` and add missing toolchain files (`postcss.config.mjs`, `src/app/globals.css`, ESLint config if using `next lint`)
+- [ ] Install frontend security/utility packages as needed (e.g., `dompurify` + `@types/dompurify` for SVG sanitization)
 - [ ] Configure `hud-frontend/next.config.mjs` (`output: "export"`, `images: { unoptimized: true }`) and `tailwind.config.ts` with cyberpunk HUD color tokens & animations
 - [ ] Verify `npx tsc --noEmit` and `npm run build` produce a clean static export in `hud-frontend/out/`
 
@@ -164,7 +177,7 @@ Master task checklist derived from [`jarvis_implementation_plan.txt`](./jarvis_i
 - [ ] Implement `hud-frontend/src/hooks/useJarvisSocket.ts`:
   - [ ] Connect to `ws://127.0.0.1:8765/ws/hud` with exponential backoff auto-reconnect and connection state indicator
   - [ ] Parse inbound JSON envelopes (`STATE_CHANGE`, `TRANSCRIPT_*`, `TTS_AUDIO_CHUNK`, `TTS_WORD_BOUNDARY`, `TTS_STREAM_END`, `VISUAL_CANVAS_UPDATE`, `CONFIRMATION_REQUIRED`, `TOOL_STATUS`, `SYSTEM_METRICS`)
-  - [ ] Provide outbound action senders (`sendApprovalDecision`, `triggerListening`, `cancelSpeech`, `sendTextPrompt`)
+  - [ ] Provide outbound action senders (`sendApprovalDecision`, `triggerListening`, `cancelSpeech`, `toggleMicMute`, `sendTextPrompt`)
 - [ ] Implement `hud-frontend/src/hooks/useAudioAnalyzer.ts`:
   - [ ] Manage shared `AudioContext`, sequential MP3 chunk decoding queue, gapless scheduled playback, and `AnalyserNode` (`fftSize = 512`, `smoothingTimeConstant = 0.82`)
   - [ ] Track active playback start timestamp (`audioStartTimeMs`) for accurate word-boundary synchronization
@@ -184,23 +197,24 @@ Master task checklist derived from [`jarvis_implementation_plan.txt`](./jarvis_i
     - [ ] `SPEAKING` (`#00f0ff` → `#ffcc33` Cyan-Gold gradient modulated by `vocalMidEnergy`)
   - [ ] Configure `@react-three/postprocessing` Bloom effect with GPU-friendly budget targeting 60 FPS on RTX 4060
 
-### 3.4 Synchronized Live Captions, Dynamic Visual Canvas & Safety Modal
+### 3.4 Synchronized Live Captions, Dynamic Visual Canvas, Safety Modal & HUD Shell
 - [ ] Implement `hud-frontend/src/components/LiveCaptions.tsx`:
   - [ ] Synchronize `TTS_WORD_BOUNDARY` timeline against `audioContext.currentTime * 1000`
   - [ ] Render glassmorphic lower-third bar (`backdrop-blur-md bg-slate-950/75 border border-cyan-500/30`)
   - [ ] Highlight active word (`text-cyan-300` with cyan glow), spoken words (`text-slate-100`), and upcoming words (`text-slate-400/70`), plus user transcript badge
 - [ ] Implement `hud-frontend/src/components/VisualCanvas.tsx`:
   - [ ] Render slide-over holographic drawer (`w-[540px] h-[720px]`) triggered by `VISUAL_CANVAS_UPDATE` with close/pin controls
-  - [ ] Support `MERMAID` mode via `mermaid.render()` with custom dark cyberpunk theme
+  - [ ] Support `MERMAID` mode via `mermaid.render()` with custom dark cyberpunk theme and syntax error fallback
   - [ ] Support `RECHARTS` mode (`AreaChart`, `BarChart`, `LineChart`, `RadarChart`) inside `<ResponsiveContainer>`
-  - [ ] Support `SVG_ANIMATION` mode with sanitized SVG mounting and CSS stroke-dashoffset animations
-  - [ ] Support `CODE_DIFF` mode with formatted diff/code block display
+  - [ ] Support `SVG_ANIMATION` mode with strict XSS sanitization (`DOMPurify` SVG profile) before mounting + CSS stroke-dashoffset animations
+  - [ ] Support `CODE_DIFF` mode with formatted diff/code block display and copy button
 - [ ] Implement `hud-frontend/src/components/SafetyModal.tsx`:
-  - [ ] Display pending `CONFIRMATION_REQUIRED` tool name, formatted arguments, and countdown timer
+  - [ ] Display pending `CONFIRMATION_REQUIRED` tool name, formatted arguments, and live countdown timer
   - [ ] Provide Approve / Reject buttons sending resolution back over WebSocket and clearing automatically if resolved via Telegram
 - [ ] Assemble `hud-frontend/src/app/layout.tsx` and `hud-frontend/src/app/page.tsx`:
   - [ ] Enforce transparent background (`bg-transparent`) for Tauri desktop overlay
-  - [ ] Add compact HUD telemetry bar (connection status, state pill, RTX 4060 VRAM gauge from `SYSTEM_METRICS`, active LLM backend badge, push-to-talk / text input bar)
+  - [ ] Add compact HUD telemetry bar (connection status, state pill, RTX 4060 VRAM gauge from `SYSTEM_METRICS`, active LLM backend badge, active MCP tool toast)
+  - [ ] Add quiet-mode text prompt drawer & quick-action controls (mic mute, interrupt `Esc`, push-to-talk, toggle Visual Canvas)
 
 ### 3.5 Tauri v2 Transparent Desktop Overlay Host (`hud-frontend/src-tauri/`)
 - [ ] Complete `hud-frontend/src-tauri/` project structure:
@@ -208,14 +222,14 @@ Master task checklist derived from [`jarvis_implementation_plan.txt`](./jarvis_i
   - [ ] Update `Cargo.toml` with Tauri v2 plugins (`tauri-plugin-global-shortcut`, tray icon support, etc.)
   - [ ] Verify `tauri.conf.json` settings (`decorations: false`, `transparent: true`, `alwaysOnTop: true`, `1440x900`)
 - [ ] Implement `hud-frontend/src-tauri/src/main.rs`:
-  - [ ] Register global hotkey (`Alt+Space`) to focus HUD / trigger `LISTENING`
+  - [ ] Register global hotkey (`Alt+Space`) to focus HUD / trigger `LISTENING` and optional mute hotkey (`Ctrl+Shift+M`)
   - [ ] Implement click-through (`set_ignore_cursor_events`) toggle hotkey/tray action so desktop underneath remains usable
-  - [ ] Implement Windows system tray menu (Show/Hide HUD, Toggle Click-Through, Toggle Always-On-Top, Quit)
+  - [ ] Implement Windows system tray menu (Show/Hide HUD, Toggle Click-Through, Toggle Always-On-Top, Mute Mic, Quit)
 - [ ] Verify Phase 3 end-to-end: run `npm run tauri dev`, test 60 FPS particle reactivity, all 6 state transitions, and Mermaid visual canvas rendering
 
 ---
 
-## Phase 4 — Google Antigravity IDE Bridge, Autostart & Production Polish
+## Phase 4 — Google Antigravity IDE Bridge & Windows 11 Autostart
 
 ### 4.1 Google Antigravity IDE Integration
 - [ ] Implement `backend/mcp_client/custom_servers/antigravity_mcp.py`:
@@ -238,12 +252,40 @@ Master task checklist derived from [`jarvis_implementation_plan.txt`](./jarvis_i
 - [ ] (Optional) Configure `docker-compose.yml` if n8n or Redis sidecars are needed
 - [ ] Execute `register_autostart.ps1` and verify reboot/sign-in autostart behavior
 
-### 4.3 End-to-End Verification, Hardening & Documentation
-- [ ] Run full system verification suite:
+---
+
+## Phase 5 — Testing, Observability, Security Hardening & CI/CD
+
+### 5.1 Observability, Logging & Latency Profiling
+- [ ] Configure structured rotating file logging (`logs/jarvis.log`, excluded from Git) alongside console logs
+- [ ] Instrument per-turn stage latency metrics (Wake Word → VAD End → Whisper STT → LLM First Token → MCP Tool Duration → First TTS Byte)
+- [ ] Expose `/api/metrics` endpoint (or HUD diagnostics popover) showing recent turn latencies, VRAM history, active model, and connected MCP server health
+
+### 5.2 Automated Test Suite (`tests/`)
+- [ ] Set up `pytest` + `pytest-asyncio` for Python backend unit & integration tests:
+  - [ ] Test `state_machine.py` transition rules and WebSocket event envelope schema
+  - [ ] Test `config.py` `.env` parsing and allowlist validation
+  - [ ] Test `safety_gate.py` approval, rejection, timeout, and dual-resolution idempotency
+  - [ ] Test `router.py` model selection rules, JSON extraction/repair, and offline fallback (with mocked Ollama/Gemini)
+  - [ ] Test `mcp_client/manager.py` tool registry aggregation and safety gate interception (with mocked MCP sessions)
+  - [ ] Test FastAPI `/health`, `/api/status`, and `/ws/hud` WebSocket contract
+- [ ] Set up frontend tests (`vitest` + `@testing-library/react`) in `hud-frontend/`:
+  - [ ] Test `useJarvisSocket` message parsing and reconnect logic
+  - [ ] Test `SafetyModal` countdown & approve/reject callbacks
+  - [ ] Test `VisualCanvas` XSS-safe SVG sanitization (`<script>` / `onload` stripping)
+
+### 5.3 Security & Privacy Hardening
+- [ ] Validate WebSocket origin / local session token on `/ws/hud` so untrusted browser tabs cannot trigger tools or approve `PRE_EXECUTION_CONFIRM`
+- [ ] Audit `HIGH_RISK_TOOLS` list and verify every mutating external/filesystem tool requires explicit confirmation
+- [ ] Audit path canonicalization checks in `antigravity_mcp.py`, `workspace_mcp.py`, and `@modelcontextprotocol/server-filesystem`
+- [ ] Audit `.gitignore`, `.env.example`, and `git status` to ensure zero API keys, OAuth tokens, or WhatsApp SQLite DBs can be committed
+
+### 5.4 CI/CD, End-to-End Verification & Final Release
+- [ ] Add GitHub Actions workflow (`.github/workflows/ci.yml`) running Python tests/compile checks, frontend `tsc --noEmit` + `npm run build`, and Rust `cargo check`
+- [ ] Run full end-to-end verification suite:
   - [ ] Phase 1 voice round-trip (wake word → Masri/English STT → British TTS + word timestamps)
   - [ ] Phase 2 MCP tools + Telegram voice + dual-channel `PRE_EXECUTION_CONFIRM`
   - [ ] Phase 3 3D HUD 60 FPS + `MERMAID` / `RECHARTS` / `SVG_ANIMATION` rendering
   - [ ] Phase 4 Antigravity IDE bridge + VRAM guard eviction under simulated GPU load
 - [ ] Run linters & type checks across all stacks (`ruff`/`compileall`, `tsc --noEmit`, `eslint`, `cargo check` / `clippy`)
-- [ ] Audit `.gitignore`, `.env.example`, and `git status` to ensure zero secrets or credential tokens are committed
-- [ ] Update `README.md` with final setup, usage, hotkeys, and troubleshooting instructions, then push final release to GitHub
+- [ ] Update `README.md` with final setup, usage, hotkeys, architecture diagram, and troubleshooting instructions, then push final release to GitHub
