@@ -1,14 +1,17 @@
-"""NVIDIA RTX 4060 8 GB VRAM monitor (pynvml) and dynamic Ollama unloader.
+"""NVIDIA RTX 4060 8 GB VRAM & GPU telemetry monitor (pynvml).
 
-TODO: Implement periodic VRAM polling and keep_alive=0 eviction when free VRAM < VRAM_MIN_FREE_MB.
+Since LLM orchestration runs in the cloud (Groq / OpenRouter), GPU memory hosts faster-whisper
+STT (~1.55 GB) and the 3D HUD, so VRAMGuard focuses on live telemetry and low-VRAM warnings.
+
+TODO: Implement periodic pynvml VRAM/utilization polling for SYSTEM_METRICS WebSocket broadcasts.
 """
 
 
 class VRAMGuard:
-    """Monitors GPU memory and evicts local Ollama models under VRAM pressure."""
+    """Monitors RTX 4060 GPU memory and broadcasts SYSTEM_METRICS telemetry."""
 
     def get_vram_status_mb(self) -> dict:
         raise NotImplementedError("TODO: Implement VRAMGuard.get_vram_status_mb")
 
-    async def unload_ollama_if_needed(self) -> None:
-        raise NotImplementedError("TODO: Implement VRAMGuard.unload_ollama_if_needed")
+    async def monitor_loop(self) -> None:
+        raise NotImplementedError("TODO: Implement VRAMGuard.monitor_loop")

@@ -1,11 +1,15 @@
-"""Hybrid LLM router selecting between local Ollama and Gemini 2.5 Flash/Pro.
+"""Cloud LLM orchestrator router using Groq and OpenRouter (with optional Gemini fallback).
 
-TODO: Implement HybridBrainRouter with VRAM pressure, Arabic complexity, and offline fallback rules.
+JARVIS acts purely as a fast personal-assistant orchestrator and tool-caller without running local
+LLMs on the RTX 4060 GPU, leaving VRAM free for faster-whisper STT and the 3D HUD.
+
+TODO: Implement HybridBrainRouter with Groq/OpenRouter AsyncOpenAI client, optional Gemini fallback,
+      and MCP tool-calling loop.
 """
 
 
 class HybridBrainRouter:
-    """Routes turns to Ollama or Gemini and coordinates MCP tool calls."""
+    """Routes turns across Groq, OpenRouter, or Gemini and coordinates MCP tool calls."""
 
     def select_backend(self, stt_meta: dict, user_text: str) -> str:
         raise NotImplementedError("TODO: Implement HybridBrainRouter.select_backend")

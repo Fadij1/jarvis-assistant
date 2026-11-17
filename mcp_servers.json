@@ -11,10 +11,10 @@
       ],
       "env": {}
     },
-    "whatsapp": {
+    "laptop-system": {
       "command": "C:/Users/fadij/Desktop/jarvis-assistant/.venv/Scripts/python.exe",
       "args": [
-        "C:/Users/fadij/Desktop/jarvis-assistant/services/whatsapp-mcp/whatsapp-mcp-server/main.py"
+        "C:/Users/fadij/Desktop/jarvis-assistant/backend/mcp_client/custom_servers/system_mcp.py"
       ],
       "env": {}
     },
@@ -29,6 +29,14 @@
       "command": "C:/Users/fadij/Desktop/jarvis-assistant/.venv/Scripts/python.exe",
       "args": [
         "C:/Users/fadij/Desktop/jarvis-assistant/backend/mcp_client/custom_servers/antigravity_mcp.py"
+      ],
+      "env": {}
+    },
+    "whatsapp": {
+      "disabled": true,
+      "command": "C:/Users/fadij/Desktop/jarvis-assistant/.venv/Scripts/python.exe",
+      "args": [
+        "C:/Users/fadij/Desktop/jarvis-assistant/services/whatsapp-mcp/whatsapp-mcp-server/main.py"
       ],
       "env": {}
     }
