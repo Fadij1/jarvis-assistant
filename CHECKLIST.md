@@ -25,9 +25,9 @@ Target Platform: **Windows 11** | **NVIDIA GeForce RTX 4060 Laptop GPU (8.0 GB V
 ### 0.2 Hardware Budget & System Prerequisites (Windows 11)
 - [x] Verify NVIDIA GPU driver and CUDA 12 compatibility via `nvidia-smi` (baseline check on 8.0 GB RTX 4060 Laptop GPU)
 - [x] Fix Windows `CUDA_VISIBLE_DEVICES` (unset/set to `0` so RTX 4060 GPU `0` is visible to `ctranslate2` / `faster-whisper`)
-- [ ] Validate optimized hardware VRAM partitioning budget (Ollama skipped — cloud LLM saves ~5.15 GB VRAM):
-  - [ ] CPU Thread Pool (`0.0 GB VRAM`): `openWakeWord` ONNX CPU (~40 MB RAM, `<3%` single-core CPU), `Silero VAD` ONNX CPU (~30 MB RAM, `<1 ms` per 32 ms frame), `edge-tts` (`en-GB-RyanNeural`, `0 MB VRAM`), `Kokoro-82M` fallback (~350 MB RAM/VRAM when active)
-  - [ ] GPU CUDA Partition (`~1.55 GB` STT + `~0.5–1.0 GB` 3D HUD, leaving **~5.5+ GB VRAM free**): `faster-whisper` (`deepdml/faster-whisper-large-v3-turbo-ct2`, `int8_float16`)
+- [x] Validate optimized hardware VRAM partitioning budget (Ollama skipped — cloud LLM saves ~5.15 GB VRAM):
+  - [x] CPU Thread Pool (`0.0 GB VRAM`): `openWakeWord` ONNX CPU (`hey_jarvis_v0.1.onnx`), `Silero VAD` ONNX CPU (`silero_vad.onnx`), `edge-tts` (`en-GB-RyanNeural`, `WordBoundary`), `Kokoro-82M` fallback (`kokoro-v1.0.onnx` + `voices-v1.0.bin`, `bm_george`) — measured `+0 MiB` GPU VRAM delta
+  - [x] GPU CUDA Partition (`1626 MiB` total used, leaving **`6561 MiB` / `6.41 GB` VRAM free** on 8 GB RTX 4060): `faster-whisper` (`deepdml/faster-whisper-large-v3-turbo-ct2`, `int8_float16`) loaded & warmed cleanly
 - [x] Check Python version (`3.13.7`) & prepare isolated `.venv` with compatible packages:
   - [x] Verify `audioop-lts`, `ctranslate2>=4.6.0` (`cp313` wheel), `sounddevice`, and `openwakeword==0.6.0` compatibility on Python `3.13.7`
   - [x] Update `backend/requirements.txt` for Cloud LLM orchestration (`openai>=1.55.0` replacing `ollama`, `mcp>=1.1.2,<2` for `FastMCP`) and install into `.venv`
@@ -42,14 +42,14 @@ Target Platform: **Windows 11** | **NVIDIA GeForce RTX 4060 Laptop GPU (8.0 GB V
   - [x] `C:/Users/fadij/Desktop/JarvisWorkspace`
   - [x] `C:/Users/fadij/Desktop/Projects`
   - [x] `C:/Users/fadij/Documents/JarvisNotes`
-- [ ] Configure `.env` with all required environment variables (and keep `.env` untracked):
+- [x] Configure `.env` with active Phase 0/1 environment variables (keeping `.env` untracked; Telegram & Google Workspace postponed to Phase 2):
   - [x] Server: `JARVIS_HOST=127.0.0.1`, `JARVIS_PORT=8765`, `LOG_LEVEL=INFO`
   - [x] Audio/Wake/VAD: `MIC_SAMPLE_RATE=16000`, `MIC_CHANNELS=1`, `MIC_CHUNK_SAMPLES=1280`, `WAKE_WORD_MODEL=hey_jarvis_v0.1`, `WAKE_WORD_THRESHOLD=0.55`, `VAD_SPEECH_THRESHOLD=0.50`, `VAD_SILENCE_DURATION_MS=850`, `MAX_UTTERANCE_SECONDS=25`
   - [x] Whisper STT: `WHISPER_MODEL_SIZE=deepdml/faster-whisper-large-v3-turbo-ct2`, `WHISPER_DEVICE=cuda`, `WHISPER_COMPUTE_TYPE=int8_float16`, `WHISPER_BEAM_SIZE=3`
-  - [x] TTS: `TTS_PRIMARY_PROVIDER=edge-tts`, `TTS_EDGE_VOICE=en-GB-RyanNeural`, `TTS_EDGE_RATE=+4%`, `TTS_EDGE_PITCH=-2Hz`, `TTS_FALLBACK_PROVIDER=kokoro`, `KOKORO_VOICE=bm_george`
-  - [ ] Cloud LLM Brain: `LLM_PRIMARY_PROVIDER=groq`, `LLM_FALLBACK_PROVIDER=openrouter`, `GROQ_API_KEY`, `GROQ_MODEL=llama-3.3-70b-versatile`, `GROQ_BASE_URL`, `OPENROUTER_API_KEY`, `OPENROUTER_MODEL`, `OPENROUTER_BASE_URL`, `GEMINI_API_KEY` (optional), `GEMINI_FLASH_MODEL`, `GEMINI_PRO_MODEL`, `VRAM_MIN_FREE_MB=950`
+  - [x] TTS: `TTS_PRIMARY_PROVIDER=edge-tts`, `TTS_EDGE_VOICE=en-GB-RyanNeural`, `TTS_EDGE_RATE=+4%`, `TTS_EDGE_PITCH=-2Hz`, `TTS_FALLBACK_PROVIDER=kokoro`, `KOKORO_VOICE=bm_george`, `KOKORO_MODEL_PATH`, `KOKORO_VOICES_PATH`
+  - [x] Cloud LLM Brain: `LLM_PRIMARY_PROVIDER=groq`, `LLM_FALLBACK_PROVIDER=openrouter`, `GROQ_API_KEY` (verified), `GROQ_MODEL=qwen/qwen3.8-27b`, `GROQ_BASE_URL`, `OPENROUTER_API_KEY` (verified), `OPENROUTER_MODEL=google/gemini-2.5-flash`, `OPENROUTER_BASE_URL`, `GEMINI_API_KEY` (ignored/optional), `VRAM_MIN_FREE_MB=950`
   - [x] Safety/Allowlists: `ALLOWLISTED_FOLDERS`, `HIGH_RISK_TOOLS` (including `system_lock_screen`, `system_run_command`), `CONFIRMATION_TIMEOUT_SECONDS=120`
-  - [ ] Bridges/Paths: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_CHAT_ID`, `GOOGLE_CREDENTIALS_PATH`, `GOOGLE_TOKEN_PATH`, `ANTIGRAVITY_BIN_PATH=D:/Antigravity/bin/antigravity.cmd`, `ANTIGRAVITY_LOG_DIR`
+  - [x] Antigravity IDE paths (`ANTIGRAVITY_BIN_PATH=D:/Antigravity/bin/antigravity.cmd`, `ANTIGRAVITY_LOG_DIR`); *(Postponed to Phase 2)* `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_CHAT_ID`, `GOOGLE_CREDENTIALS_PATH`, `GOOGLE_TOKEN_PATH`
 - [x] Implement `scripts/setup_windows.ps1` automating CUDA checks, `.venv` creation, pip installs, runtime verification, and folder provisioning
 - [x] Create `scripts/doctor.py` preflight diagnostic script checking Python packages/APIs, CUDA DLLs, GPU/VRAM, Node/FFmpeg/Rust/MSVC/WebView2, Cloud LLM keys, Antigravity CLI, audio devices, and `.env`
 
@@ -118,7 +118,7 @@ Target Platform: **Windows 11** | **NVIDIA GeForce RTX 4060 Laptop GPU (8.0 GB V
 - [ ] Implement `HybridBrainRouter` in `backend/brain/router.py`:
   - [ ] Initialize `openai.AsyncOpenAI` clients for **Groq** (`GROQ_BASE_URL`, `GROQ_API_KEY`, `GROQ_MODEL`) and **OpenRouter** (`OPENROUTER_BASE_URL`, `OPENROUTER_API_KEY`, `OPENROUTER_MODEL`), plus optional `google.genai.Client`
   - [ ] Implement `select_backend(stt_meta, user_text)`:
-    - [ ] Primary (`GROQ`): ultra-fast tool-calling & daily laptop orchestration (`llama-3.3-70b-versatile`)
+    - [ ] Primary (`GROQ`): ultra-fast tool-calling & daily laptop orchestration (`qwen/qwen3.8-27b`)
     - [ ] Complex Arabic / architecture / reasoning fallback (`OPENROUTER` or `GEMINI_FLASH`/`GEMINI_PRO`): when `contains_arabic` complex reasoning or `architecture`/`diagram` keywords appear, or on Groq rate-limit/error
   - [ ] Implement OpenAI-compatible multi-turn tool-calling loop (`tools=[...]`, `tool_choice="auto"`, max-hop guard) dispatching via `mcp_manager.call_tool(...)`
   - [ ] Parse final JSON response into `spoken_response` + `hud_canvas` and broadcast `VISUAL_CANVAS_UPDATE` when `mode != "NONE"`

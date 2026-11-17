@@ -12,6 +12,7 @@ venv/
 *.env.local
 backend/credentials/*.json
 !backend/credentials/.gitkeep
+backend/models/
 
 # Node / Next.js
 hud-frontend/node_modules/

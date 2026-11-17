@@ -364,7 +364,7 @@ def check_cloud_llm_and_antigravity(env_vals: dict[str, str]) -> bool:
     has_gemini = not _is_placeholder(env_vals.get("GEMINI_API_KEY"))
     _status_line(
         "PASS" if has_groq else "WARN",
-        f"Groq ({env_vals.get('GROQ_MODEL', 'llama-3.3-70b-versatile')})",
+        f"Groq ({env_vals.get('GROQ_MODEL', 'qwen/qwen3.8-27b')})",
         "API key configured" if has_groq else "GROQ_API_KEY still placeholder in .env",
     )
     _status_line(
@@ -375,7 +375,7 @@ def check_cloud_llm_and_antigravity(env_vals: dict[str, str]) -> bool:
     _status_line(
         "PASS" if has_gemini else "INFO",
         f"Gemini fallback ({env_vals.get('GEMINI_FLASH_MODEL', 'gemini-2.5-flash')})",
-        "API key configured" if has_gemini else "optional / placeholder in .env",
+        "API key configured" if has_gemini else "ignored / postponed",
     )
 
     agy_bin = Path(env_vals.get("ANTIGRAVITY_BIN_PATH", "D:/Antigravity/bin/antigravity.cmd"))
@@ -394,6 +394,29 @@ def check_cloud_llm_and_antigravity(env_vals: dict[str, str]) -> bool:
         str(agy_logs),
     )
     return agy_bin_ok
+
+
+def check_local_model_caches(env_vals: dict[str, str]) -> bool:
+    print("\n=== Local Audio & Speech Model Caches ===")
+    import openwakeword
+
+    oww_models_dir = Path(openwakeword.__file__).resolve().parent / "resources" / "models"
+    wake_model = env_vals.get("WAKE_WORD_MODEL", "hey_jarvis_v0.1")
+    oww_ok = (oww_models_dir / f"{wake_model}.onnx").is_file()
+    vad_ok = (oww_models_dir / "silero_vad.onnx").is_file()
+    _status_line("PASS" if oww_ok else "WARN", f"openWakeWord ({wake_model}.onnx)", str(oww_models_dir))
+    _status_line("PASS" if vad_ok else "WARN", "Silero VAD (silero_vad.onnx)", str(oww_models_dir))
+
+    kokoro_model = Path(env_vals.get("KOKORO_MODEL_PATH", str(REPO_ROOT / "backend/models/kokoro/kokoro-v1.0.onnx")))
+    kokoro_voices = Path(env_vals.get("KOKORO_VOICES_PATH", str(REPO_ROOT / "backend/models/kokoro/voices-v1.0.bin")))
+    kokoro_ok = kokoro_model.is_file() and kokoro_voices.is_file()
+    _status_line("PASS" if kokoro_ok else "WARN", "Kokoro-82M offline TTS", str(kokoro_model.parent))
+
+    whisper_repo = env_vals.get("WHISPER_MODEL_SIZE", "deepdml/faster-whisper-large-v3-turbo-ct2")
+    whisper_cache = Path.home() / ".cache" / "huggingface" / "hub" / f"models--{whisper_repo.replace('/', '--')}"
+    whisper_ok = whisper_cache.is_dir()
+    _status_line("PASS" if whisper_ok else "WARN", f"faster-whisper ({whisper_repo})", str(whisper_cache))
+    return oww_ok and vad_ok and kokoro_ok and whisper_ok
 
 
 def check_audio_devices() -> bool:
@@ -421,15 +444,20 @@ def check_env_and_folders(env_vals: dict[str, str]) -> bool:
         _status_line("FAIL", ".env file", f"missing at {ENV_PATH}")
         return False
 
+    postponed_set = {"GEMINI_API_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_ALLOWED_CHAT_ID"}
     missing_keys = [k for k in example_vals if k not in env_vals or not env_vals[k]]
     placeholder_keys = [k for k, v in env_vals.items() if _is_placeholder(v)]
+    active_placeholders = [k for k in placeholder_keys if k not in postponed_set]
+    postponed_placeholders = [k for k in placeholder_keys if k in postponed_set]
     _status_line(
         "PASS" if not missing_keys else "FAIL",
         f".env keys ({len(env_vals)}/{len(example_vals)} defined)",
         "all required keys present" if not missing_keys else f"missing: {', '.join(missing_keys)}",
     )
-    if placeholder_keys:
-        _status_line("WARN", "Placeholder secrets in .env", ", ".join(placeholder_keys))
+    if active_placeholders:
+        _status_line("WARN", "Placeholder secrets in .env", ", ".join(active_placeholders))
+    if postponed_placeholders:
+        _status_line("INFO", "Postponed placeholder keys in .env", ", ".join(postponed_placeholders))
 
     folders_raw = env_vals.get("ALLOWLISTED_FOLDERS", "[]")
     folders_ok = True
@@ -455,10 +483,11 @@ def main() -> int:
     gpu_ok = check_gpu()
     cli_res = check_cli_tools()
     llm_agy_ok = check_cloud_llm_and_antigravity(env_vals)
+    models_ok = check_local_model_caches(env_vals)
     audio_ok = check_audio_devices()
     env_ok = check_env_and_folders(env_vals)
 
-    all_ok = py_ok and gpu_ok and all(cli_res.values()) and llm_agy_ok and audio_ok and env_ok
+    all_ok = py_ok and gpu_ok and all(cli_res.values()) and llm_agy_ok and models_ok and audio_ok and env_ok
     print("\n=== Summary ===")
     print("READY" if all_ok else "INCOMPLETE — review [FAIL] / [WARN] items above.")
     return 0 if all_ok else 1
