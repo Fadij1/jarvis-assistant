@@ -110,6 +110,7 @@ class JarvisOrchestrator:
         self.safety_gate = safety_gate or PreExecutionSafetyGate(
             high_risk_tools=self.settings.HIGH_RISK_TOOLS,
             timeout_sec=self.settings.CONFIRMATION_TIMEOUT_SECONDS,
+            allowlisted_folders=self.settings.ALLOWLISTED_FOLDERS,
         )
         self.vram_guard = vram_guard or VRAMGuard(self.settings)
         self.fact_store = fact_store or PersistentMemoryStore(db_path=self.settings.MEMORY_DB_PATH)
@@ -168,7 +169,11 @@ class JarvisOrchestrator:
             self._mcp_ready = True
         else:
             try:
-                pool = MCPClientPool()
+                pool = MCPClientPool(
+                    settings=self.settings,
+                    safety_gate=self.safety_gate,
+                    state_machine=self.state_machine,
+                )
                 await pool.initialize()
                 self.mcp_pool = pool
                 active_mcp = pool

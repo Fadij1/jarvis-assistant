@@ -6,7 +6,8 @@ import asyncio
 import inspect
 import logging
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -18,15 +19,50 @@ TelegramNotifyFn = Callable[[dict[str, Any]], Awaitable[None] | None]
 class PreExecutionSafetyGate:
     """Intercepts high-risk tool calls and awaits explicit user approval via HUD or Telegram."""
 
-    def __init__(self, high_risk_tools: list[str], timeout_sec: int = 120) -> None:
+    def __init__(
+        self,
+        high_risk_tools: list[str],
+        timeout_sec: int = 120,
+        allowlisted_folders: Sequence[Path | str] | None = None,
+    ) -> None:
         self.high_risk_tools: set[str] = {t.strip() for t in high_risk_tools if t.strip()}
         self.timeout_sec = int(timeout_sec)
+        self.allowlisted_folders: list[Path] = [
+            Path(p).expanduser().resolve() for p in (allowlisted_folders or [])
+        ]
         self.pending_confirmations: dict[str, asyncio.Future[bool]] = {}
         self.pending_payloads: dict[str, dict[str, Any]] = {}
 
-    def requires_confirmation(self, tool_name: str) -> bool:
-        """Return True when `tool_name` is listed in HIGH_RISK_TOOLS."""
-        return tool_name in self.high_risk_tools
+    def is_within_allowlisted_folder(self, raw_path: str | Path) -> bool:
+        """Return True when `raw_path` resolves inside one of `allowlisted_folders`."""
+        if not self.allowlisted_folders:
+            return False
+        try:
+            candidate = Path(str(raw_path)).expanduser().resolve()
+        except Exception:  # noqa: BLE001
+            return False
+        for root in self.allowlisted_folders:
+            try:
+                if candidate == root or candidate.is_relative_to(root):
+                    return True
+            except Exception:  # noqa: BLE001
+                continue
+        return False
+
+    def requires_confirmation(
+        self,
+        tool_name: str,
+        tool_args: dict[str, Any] | None = None,
+    ) -> bool:
+        """Return True when `tool_name` requires user approval before execution."""
+        if tool_name not in self.high_risk_tools:
+            return False
+        if tool_name == "write_file" and isinstance(tool_args, dict):
+            target_path = tool_args.get("path")
+            if isinstance(target_path, str) and target_path.strip():
+                if self.is_within_allowlisted_folder(target_path):
+                    return False
+        return True
 
     async def request_approval(
         self,

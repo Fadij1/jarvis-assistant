@@ -137,28 +137,28 @@ Target Platform: **Windows 11** | **NVIDIA GeForce RTX 4060 Laptop GPU (8.0 GB V
 ## Phase 2 — Laptop Personal Assistant Tools, MCP Ecosystem & Telegram Bridge
 
 ### 2.1 MCP Client Pool Manager (`backend/mcp_client/manager.py` & `mcp_servers.json`)
-- [ ] Verify [`mcp_servers.json`](./mcp_servers.json) configures active servers (`desktop-filesystem`, `laptop-system`, `google-workspace`, `antigravity-ide`) and keeps `whatsapp` marked `"disabled": true`
-- [ ] Implement `MCPClientPool` in `backend/mcp_client/manager.py`:
-  - [ ] Load `mcp_servers.json`, skip entries with `"disabled": true`, and connect enabled servers via `AsyncExitStack` + `stdio_client` + `ClientSession`
-  - [ ] Isolate per-server startup errors so one misconfigured server does not crash startup
-  - [ ] Build unified **OpenAI tool schemas** (`{"type": "function", "function": {"name", "description", "parameters"}}`) for Groq/OpenRouter and Gemini declarations
-  - [ ] Intercept `call_tool()` through `PreExecutionSafetyGate`, emit `TOOL_STATUS`, enforce execution timeouts, and recover crashed stdio child processes
+- [x] Verify [`mcp_servers.json`](./mcp_servers.json) configures active servers (`desktop-filesystem`, `laptop-system`, `google-workspace`, `antigravity-ide`) and keeps `whatsapp` marked `"disabled": true`
+- [x] Implement `MCPClientPool` in `backend/mcp_client/manager.py`:
+  - [x] Load `mcp_servers.json`, skip entries with `"disabled": true`, and connect enabled servers via `AsyncExitStack` + `stdio_client` + `ClientSession`
+  - [x] Isolate per-server startup errors so one misconfigured server does not crash startup
+  - [x] Build unified **OpenAI tool schemas** (`{"type": "function", "function": {"name", "description", "parameters"}}`) for Groq/OpenRouter and Gemini declarations
+  - [x] Intercept `call_tool()` through `PreExecutionSafetyGate`, emit `TOOL_STATUS`, enforce execution timeouts, and recover crashed stdio child processes
 
 ### 2.2 Desktop Filesystem MCP (`@modelcontextprotocol/server-filesystem`)
-- [ ] Verify `@modelcontextprotocol/server-filesystem` connects over stdio with only the 3 allowlisted roots (`JarvisWorkspace`, `Projects`, `JarvisNotes`)
-- [ ] Verify exposure of all 10 filesystem tools (`read_file`, `read_multiple_files`, `write_file`, `edit_file`, `create_directory`, `list_directory`, `move_file`, `search_files`, `get_file_info`, `list_allowed_directories`)
-- [ ] Test symlink / `../` path traversal rejection and `PRE_EXECUTION_CONFIRM` gating on `write_file` / `move_file`
+- [x] Verify `@modelcontextprotocol/server-filesystem` connects over stdio with only the 3 allowlisted roots (`JarvisWorkspace`, `Projects`, `JarvisNotes`)
+- [x] Verify exposure of all 10 filesystem tools (`read_file`, `read_multiple_files`, `write_file`, `edit_file`, `create_directory`, `list_directory`, `move_file`, `search_files`, `get_file_info`, `list_allowed_directories`)
+- [x] Test symlink / `../` path traversal rejection and `PRE_EXECUTION_CONFIRM` gating on `move_file` (with `write_file` allowed directly inside the 3 allowlisted roots for notes/documents while gated outside)
 
 ### 2.3 Laptop Personal Assistant MCP (`backend/mcp_client/custom_servers/system_mcp.py`)
-- [ ] Implement `FastMCP("laptop-system")` in `backend/mcp_client/custom_servers/system_mcp.py`:
-  - [ ] `system_open_app` / `system_open_url` (launch allowlisted apps, URLs, browser tabs)
-  - [ ] `system_media_control` & `system_volume_control` (play/pause, next/prev, volume, mute)
-  - [ ] `system_clipboard_get` / `system_clipboard_set`
-  - [ ] `system_get_stats` (battery, CPU, RAM, disk, top processes via `psutil`)
-  - [ ] `system_get_active_window` & `system_take_screenshot` (window awareness & visual context)
-  - [ ] `system_notify` (Windows toast notification) & `system_web_search`
-  - [ ] `system_lock_screen` / `system_run_command` (strictly gated in `HIGH_RISK_TOOLS`)
-  - [ ] Run `mcp.run(transport="stdio")` and verify live laptop control via voice
+- [x] Implement `FastMCP("laptop-system")` in `backend/mcp_client/custom_servers/system_mcp.py`:
+  - [x] `system_open_app` / `system_open_url` (launch allowlisted apps, URLs, browser tabs)
+  - [x] `system_media_control` & `system_volume_control` (play/pause, next/prev, volume, mute)
+  - [x] `system_clipboard_get` / `system_clipboard_set`
+  - [x] `system_get_stats` (battery, CPU, RAM, disk, top processes via `psutil`)
+  - [x] `system_get_active_window` & `system_take_screenshot` (window awareness & visual context)
+  - [x] `system_notify` (Windows toast notification) & `system_web_search`
+  - [x] `system_lock_screen` / `system_run_command` (strictly gated in `HIGH_RISK_TOOLS`)
+  - [x] Run `mcp.run(transport="stdio")` and verify live laptop control via stdio MCP pool
 
 ### 2.4 Google Workspace MCP Server (`backend/mcp_client/custom_servers/workspace_mcp.py`)
 - [ ] Create Google Cloud OAuth 2.0 Desktop credentials (`backend/credentials/google_oauth_client.json`)

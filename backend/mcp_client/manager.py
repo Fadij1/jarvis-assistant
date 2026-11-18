@@ -1,18 +1,447 @@
-"""AsyncExitStack MCP stdio/SSE client pool using the official mcp Python SDK.
+"""AsyncExitStack MCP stdio client pool using the official mcp Python SDK."""
 
-TODO: Implement MCPClientPool to load mcp_servers.json, discover tools,
-      and enforce PreExecutionSafetyGate on tool invocation.
-"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import inspect
+import json
+import logging
+import os
+import shutil
+from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+from backend.brain.safety_gate import PreExecutionSafetyGate
+from backend.config import REPO_ROOT, Settings, get_settings
+from backend.state_machine import (
+     VALID_TRANSITIONS,
+    AssistantState,
+    EventType,
+    JarvisStateMachine,
+)
+
+logger = logging.getLogger(__name__)
+
+WsBroadcastFn = Callable[[str, dict[str, Any]], Awaitable[None] | None]
+TelegramNotifyFn = Callable[[dict[str, Any]], Awaitable[None] | None]
+
+
+@dataclass
+class _ServerHandle:
+    """Tracks an active MCP stdio server connection and its discovered tool names."""
+
+    name: str
+    config: dict[str, Any]
+    stack: AsyncExitStack
+    session: ClientSession
+    tool_names: list[str] = field(default_factory=list)
+
+
+def _normalize_parameters_schema(raw_schema: Any) -> dict[str, Any]:
+    """Ensure tool inputSchema is a valid JSON Schema object for OpenAI/Groq/OpenRouter."""
+    if not isinstance(raw_schema, dict):
+        return {"type": "object", "properties": {}}
+    schema = dict(raw_schema)
+    schema.setdefault("type", "object")
+    schema.setdefault("properties", {})
+    return schema
+
+
+def _extract_mcp_result_payload(call_result: Any) -> tuple[bool, Any]:
+    """Extract (is_error, structured_payload) from an MCP CallToolResult."""
+    is_error = bool(getattr(call_result, "isError", False))
+    content_items = getattr(call_result, "content", None) or []
+    extracted: list[Any] = []
+
+    for item in content_items:
+        text = getattr(item, "text", None)
+        if isinstance(text, str):
+            stripped = text.strip()
+            if stripped.startswith(("{", "[")):
+                try:
+                    extracted.append(json.loads(stripped))
+                    continue
+                except json.JSONDecodeError:
+                    pass
+            extracted.append(text)
+        elif hasattr(item, "model_dump"):
+            extracted.append(item.model_dump(mode="json"))
+        else:
+            extracted.append(str(item))
+
+    if len(extracted) == 1:
+        return is_error, extracted[0]
+    return is_error, extracted
 
 
 class MCPClientPool:
-    """Manages connections to configured MCP servers and aggregates tool schemas."""
+    """Manages connections to configured MCP servers, aggregates schemas, and enforces safety gating."""
+
+    def __init__(
+        self,
+        config_path: Path | None = None,
+        *,
+        settings: Settings | None = None,
+        safety_gate: PreExecutionSafetyGate | None = None,
+        state_machine: JarvisStateMachine | None = None,
+        tool_timeout_sec: float = 45.0,
+        startup_timeout_sec: float = 20.0,
+    ) -> None:
+        self.settings = settings or get_settings()
+        self.config_path = config_path or (REPO_ROOT / "mcp_servers.json")
+        self.safety_gate = safety_gate or PreExecutionSafetyGate(
+            high_risk_tools=self.settings.HIGH_RISK_TOOLS,
+            timeout_sec=self.settings.CONFIRMATION_TIMEOUT_SECONDS,
+            allowlisted_folders=self.settings.ALLOWLISTED_FOLDERS,
+        )
+        self.state_machine = state_machine
+        self.tool_timeout_sec = float(tool_timeout_sec)
+        self.startup_timeout_sec = float(startup_timeout_sec)
+
+        self._servers: dict[str, _ServerHandle] = {}
+        self._server_configs: dict[str, dict[str, Any]] = {}
+        self.tool_to_server: dict[str, str] = {}
+        self.openai_tools: list[dict[str, Any]] = []
+        self.gemini_tools: list[dict[str, Any]] = []
+        self._tool_schemas_by_server: dict[str, list[dict[str, Any]]] = {}
+        self._lock = asyncio.Lock()
+
+    @property
+    def active_servers(self) -> list[str]:
+        """Return names of currently connected MCP servers."""
+        return list(self._servers.keys())
 
     async def initialize(self) -> None:
-        raise NotImplementedError("TODO: Implement MCPClientPool.initialize")
+        """Load mcp_servers.json and connect all enabled MCP servers with error isolation."""
+        if not self.config_path.is_file():
+            logger.warning("mcp_servers.json not found at %s; starting with 0 MCP servers.", self.config_path)
+            return
 
-    async def call_tool(self, tool_name: str, arguments: dict, ws_broadcast_fn, telegram_notify_fn) -> dict:
-        raise NotImplementedError("TODO: Implement MCPClientPool.call_tool")
+        raw_cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
+        servers_map = raw_cfg.get("mcpServers", {})
+        if not isinstance(servers_map, dict):
+            return
+
+        for server_name, server_cfg in servers_map.items():
+            if not isinstance(server_cfg, dict):
+                continue
+            if bool(server_cfg.get("disabled", False)):
+                logger.info("Skipping disabled MCP server '%s'.", server_name)
+                continue
+            self._server_configs[server_name] = server_cfg
+            await self._connect_server(server_name, server_cfg)
+
+        self._rebuild_aggregated_schemas()
+        logger.info(
+            "MCPClientPool initialized: %d active server(s) (%s), %d total tool(s).",
+            len(self._servers),
+            ", ".join(self.active_servers) or "none",
+            len(self.openai_tools),
+        )
+
+    async def _connect_server(self, server_name: str, server_cfg: dict[str, Any]) -> bool:
+        """Connect a single stdio MCP server inside its own AsyncExitStack."""
+        raw_cmd = str(server_cfg.get("command", "")).strip()
+        if not raw_cmd:
+            logger.warning("MCP server '%s' has no command; skipping.", server_name)
+            return False
+
+        resolved_cmd = shutil.which(raw_cmd) or raw_cmd
+        raw_args = server_cfg.get("args", [])
+        args = [str(a) for a in raw_args] if isinstance(raw_args, list) else []
+
+        env = dict(os.environ)
+        extra_env = server_cfg.get("env")
+        if isinstance(extra_env, dict):
+            for k, v in extra_env.items():
+                env[str(k)] = str(v)
+
+        stack = AsyncExitStack()
+        try:
+            params = StdioServerParameters(command=resolved_cmd, args=args, env=env)
+            read_stream, write_stream = await stack.enter_async_context(stdio_client(params))
+            session = await stack.enter_async_context(ClientSession(read_stream, write_stream))
+            await asyncio.wait_for(session.initialize(), timeout=self.startup_timeout_sec)
+            tools_resp = await asyncio.wait_for(session.list_tools(), timeout=self.startup_timeout_sec)
+        except BaseException as exc:  # noqa: BLE001
+            with contextlib.suppress(BaseException):
+                await stack.aclose()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            logger.warning("MCP server '%s' failed to start (skipping): %s", server_name, exc)
+            return False
+
+        discovered_names: list[str] = []
+        server_schemas: list[dict[str, Any]] = []
+        for tool in getattr(tools_resp, "tools", []) or []:
+            t_name = str(getattr(tool, "name", "")).strip()
+            if not t_name:
+                continue
+            t_desc = str(getattr(tool, "description", "") or f"MCP tool {t_name} ({server_name})")
+            t_params = _normalize_parameters_schema(getattr(tool, "inputSchema", None))
+            discovered_names.append(t_name)
+            server_schemas.append(
+                {
+                    "name": t_name,
+                    "description": t_desc,
+                    "parameters": t_params,
+                }
+            )
+
+        self._servers[server_name] = _ServerHandle(
+            name=server_name,
+            config=server_cfg,
+            stack=stack,
+            session=session,
+            tool_names=discovered_names,
+        )
+        self._tool_schemas_by_server[server_name] = server_schemas
+        logger.info("Connected MCP server '%s' with %d tool(s).", server_name, len(discovered_names))
+        return True
+
+    def _rebuild_aggregated_schemas(self) -> None:
+        """Rebuild unified OpenAI and Gemini tool declaration lists across connected servers."""
+        self.tool_to_server.clear()
+        self.openai_tools.clear()
+        self.gemini_tools.clear()
+
+        for server_name, schemas in self._tool_schemas_by_server.items():
+            if server_name not in self._servers:
+                continue
+            for item in schemas:
+                t_name = item["name"]
+                self.tool_to_server[t_name] = server_name
+                self.openai_tools.append(
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": t_name,
+                            "description": item["description"],
+                            "parameters": item["parameters"],
+                        },
+                    }
+                )
+                self.gemini_tools.append(
+                    {
+                        "name": t_name,
+                        "description": item["description"],
+                        "parameters": item["parameters"],
+                    }
+                )
+
+    async def _reconnect_server(self, server_name: str) -> bool:
+        """Close a crashed stdio server handle and respawn it from saved config."""
+        cfg = self._server_configs.get(server_name)
+        if cfg is None:
+            return False
+        old_handle = self._servers.pop(server_name, None)
+        if old_handle is not None:
+            with contextlib.suppress(BaseException):
+                await old_handle.stack.aclose()
+        logger.warning("Reconnecting crashed MCP stdio server '%s'...", server_name)
+        ok = await self._connect_server(server_name, cfg)
+        self._rebuild_aggregated_schemas()
+        return ok
+
+    async def _emit_tool_status(
+        self,
+        ws_broadcast_fn: WsBroadcastFn | None,
+        payload: dict[str, Any],
+    ) -> None:
+        if ws_broadcast_fn is not None:
+            try:
+                res = ws_broadcast_fn(EventType.TOOL_STATUS.value, payload)
+                if inspect.isawaitable(res):
+                    await res
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Failed broadcasting TOOL_STATUS: %s", exc)
+        elif self.state_machine is not None:
+            await self.state_machine.emit_event(EventType.TOOL_STATUS, payload)
+
+    async def _transition_state_safe(
+        self,
+        target: AssistantState,
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        if self.state_machine is None:
+            return
+        allowed = VALID_TRANSITIONS.get(self.state_machine.state, frozenset())
+        if target in allowed:
+            await self.state_machine.transition_to(target, payload)
+
+    async def call_tool(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+        ws_broadcast_fn: WsBroadcastFn | None = None,
+        telegram_notify_fn: TelegramNotifyFn | None = None,
+    ) -> dict[str, Any]:
+        """Execute an MCP tool with PreExecutionSafetyGate interception, timeout, and crash recovery."""
+        args = dict(arguments or {})
+        server_name = self.tool_to_server.get(tool_name)
+        if server_name is None or server_name not in self._servers:
+            return {
+                "status": "ERROR",
+                "tool": tool_name,
+                "error": f"Tool '{tool_name}' is not available in any active MCP server.",
+            }
+
+        if self.safety_gate is not None and self.safety_gate.requires_confirmation(tool_name, args):
+            await self._transition_state_safe(
+                AssistantState.PRE_EXECUTION_CONFIRM,
+                {"tool": tool_name, "server": server_name},
+            )
+            await self._emit_tool_status(
+                ws_broadcast_fn,
+                {
+                    "tool": tool_name,
+                    "server": server_name,
+                    "status": "AWAITING_CONFIRMATION",
+                    "arguments": args,
+                },
+            )
+            approved = await self.safety_gate.request_approval(
+                tool_name,
+                args,
+                ws_broadcast_fn=ws_broadcast_fn,
+                telegram_notify_fn=telegram_notify_fn,
+            )
+            if not approved:
+                await self._transition_state_safe(
+                    AssistantState.THINKING,
+                    {"tool": tool_name, "status": "DENIED"},
+                )
+                await self._emit_tool_status(
+                    ws_broadcast_fn,
+                    {"tool": tool_name, "server": server_name, "status": "DENIED"},
+                )
+                return {
+                    "status": "DENIED",
+                    "tool": tool_name,
+                    "server": server_name,
+                    "error": f"Execution of '{tool_name}' was rejected or timed out.",
+                }
+
+        await self._transition_state_safe(
+            AssistantState.EXECUTING_TOOL,
+            {"tool": tool_name, "server": server_name},
+        )
+        await self._emit_tool_status(
+            ws_broadcast_fn,
+            {
+                "tool": tool_name,
+                "server": server_name,
+                "status": "RUNNING",
+                "arguments": args,
+            },
+        )
+
+        try:
+            call_result = await self._invoke_with_recovery(server_name, tool_name, args)
+            is_error, payload = _extract_mcp_result_payload(call_result)
+            status_str = "ERROR" if is_error else "SUCCESS"
+            await self._emit_tool_status(
+                ws_broadcast_fn,
+                {
+                    "tool": tool_name,
+                    "server": server_name,
+                    "status": "ERROR" if is_error else "COMPLETED",
+                },
+            )
+            if is_error:
+                return {
+                    "status": "ERROR",
+                    "tool": tool_name,
+                    "server": server_name,
+                    "error": payload,
+                }
+            return {
+                "status": status_str,
+                "tool": tool_name,
+                "server": server_name,
+                "result": payload,
+            }
+        except asyncio.TimeoutError:
+            await self._emit_tool_status(
+                ws_broadcast_fn,
+                {"tool": tool_name, "server": server_name, "status": "TIMEOUT"},
+            )
+            return {
+                "status": "ERROR",
+                "tool": tool_name,
+                "server": server_name,
+                "error": f"Tool '{tool_name}' timed out after {self.tool_timeout_sec:.0f}s.",
+            }
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Error executing MCP tool '%s' on '%s': %s", tool_name, server_name, exc)
+            await self._emit_tool_status(
+                ws_broadcast_fn,
+                {"tool": tool_name, "server": server_name, "status": "ERROR", "error": str(exc)},
+            )
+            return {
+                "status": "ERROR",
+                "tool": tool_name,
+                "server": server_name,
+                "error": str(exc),
+            }
+        finally:
+            await self._transition_state_safe(
+                AssistantState.THINKING,
+                {"tool": tool_name, "server": server_name},
+            )
+
+    async def _invoke_with_recovery(
+        self,
+        server_name: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+    ) -> Any:
+        async with self._lock:
+            handle = self._servers.get(server_name)
+            if handle is None:
+                raise RuntimeError(f"Server '{server_name}' is not connected.")
+            try:
+                return await asyncio.wait_for(
+                    handle.session.call_tool(tool_name, arguments),
+                    timeout=self.tool_timeout_sec,
+                )
+            except asyncio.TimeoutError:
+                raise
+            except asyncio.CancelledError:
+                raise
+            except BaseException as first_exc:  # noqa: BLE001
+                logger.warning(
+                    "MCP tool '%s' on '%s' raised %s; attempting stdio server recovery...",
+                    tool_name,
+                    server_name,
+                    first_exc,
+                )
+                reconnected = await self._reconnect_server(server_name)
+                if not reconnected or server_name not in self._servers:
+                    raise RuntimeError(
+                        f"MCP server '{server_name}' crashed and could not reconnect: {first_exc}"
+                    ) from first_exc
+                recovered_handle = self._servers[server_name]
+                return await asyncio.wait_for(
+                    recovered_handle.session.call_tool(tool_name, arguments),
+                    timeout=self.tool_timeout_sec,
+                )
 
     async def close(self) -> None:
-        raise NotImplementedError("TODO: Implement MCPClientPool.close")
+        """Close all connected MCP server sessions and stdio pipes."""
+        async with self._lock:
+            handles = list(self._servers.values())
+            self._servers.clear()
+            self.tool_to_server.clear()
+            self.openai_tools.clear()
+            self.gemini_tools.clear()
+            for handle in reversed(handles):
+                with contextlib.suppress(BaseException):
+                    await handle.stack.aclose()

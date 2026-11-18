@@ -47,6 +47,13 @@ class _FakeRouter:
         }
 
 
+class _FakeMCPPool:
+    openai_tools: list[dict] = []
+
+    async def close(self) -> None:
+        return None
+
+
 def _make_test_app():
     settings = Settings()
     fake_tts = _FakeTTS()
@@ -57,6 +64,7 @@ def _make_test_app():
         fact_store=fact_store,
         tts=fake_tts,  # type: ignore[arg-type]
         router=_FakeRouter(),  # type: ignore[arg-type]
+        mcp_pool=_FakeMCPPool(),
         enable_audio=False,
         enable_gpu_stt=False,
         enable_vram_monitor=False,
