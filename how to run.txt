@@ -4,4 +4,9 @@ cd C:\Users\fadij\Desktop\jarvis-assistant
 
 Terminal 2: frontend
 cd C:\Users\fadij\Desktop\jarvis-assistant\hud-frontend
-npm run dev or npm run tauri dev
+npm run dev 
+
+or 
+
+$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
+npm run tauri dev

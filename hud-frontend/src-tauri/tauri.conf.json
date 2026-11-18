@@ -21,7 +21,8 @@
         "alwaysOnTop": true,
         "skipTaskbar": false,
         "resizable": true,
-        "center": true
+        "center": true,
+        "additionalBrowserArgs": "--force_high_performance_gpu --ignore-gpu-blocklist --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"
       }
     ]
   }
