@@ -94,13 +94,13 @@ Target Platform: **Windows 11** | **NVIDIA GeForce RTX 4060 Laptop GPU (8.0 GB V
   - [x] Run standalone live mic benchmark speaking `"يا جارفيس افتح الفولدر بتاع البروجكت"` (`scripts/test_stt_live.py`) and confirm `contains_arabic: True` + VRAM via `pynvml`/`nvidia-smi` (`+1107 MiB` delta, `1563 MiB` total)
 
 ### 1.4 British English Streaming TTS (`backend/audio/tts_engine.py`)
-- [ ] Implement `JarvisTTSEngine` in `backend/audio/tts_engine.py`:
-  - [ ] Primary provider (`edge-tts` `en-GB-RyanNeural`, `rate`, `pitch`) explicitly passing `boundary="WordBoundary"` (required in `edge-tts 7.x`)
-  - [ ] Emit base64 `TTS_AUDIO_CHUNK` (`mp3`), `TTS_WORD_BOUNDARY` (`offset_ms`, `duration_ms` converted from 100-ns ticks), and `TTS_STREAM_END`
-  - [ ] Offline fallback provider (`kokoro-onnx` `bm_george`) when `edge-tts` raises network/timeout errors
-  - [ ] Support `cancel()` for immediate barge-in abort mid-sentence
-  - [ ] Implement `synthesize_ogg_bytes(text: str) -> bytes` via `ffmpeg` for Telegram `send_voice` replies
-  - [ ] Add optional subtle UI chimes (wake detected, confirmation required, Antigravity task completed, error)
+- [x] Implement `JarvisTTSEngine` in `backend/audio/tts_engine.py`:
+  - [x] Primary provider (`edge-tts` `en-GB-RyanNeural`, `rate`, `pitch`) explicitly passing `boundary="WordBoundary"` (required in `edge-tts 7.x`)
+  - [x] Emit base64 `TTS_AUDIO_CHUNK` (`mp3`), `TTS_WORD_BOUNDARY` (`offset_ms`, `duration_ms` converted from 100-ns ticks), and `TTS_STREAM_END`
+  - [x] Offline fallback provider (`kokoro-onnx` `bm_george`) when `edge-tts` raises network/timeout errors + optional `play_locally` (`sounddevice` + `ffmpeg`) fallback before HUD connects
+  - [x] Support `cancel()` for immediate barge-in abort mid-sentence
+  - [x] Implement `synthesize_ogg_bytes(text: str) -> bytes` via `ffmpeg` (`libopus`) for Telegram `send_voice` replies
+  - [x] Add optional subtle UI chimes (`generate_chime_mp3`: wake, confirm, complete, error)
 
 ### 1.5 Cloud LLM Orchestrator Brain, Prompts, Memory, Telemetry & Safety Gate
 - [ ] Implement `backend/brain/prompts.py`:

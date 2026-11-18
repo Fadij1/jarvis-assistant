@@ -4,15 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import os
-import shutil
 import site
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from backend.audio._ffmpeg import run_ffmpeg
 from backend.config import Settings
 
 
@@ -78,23 +77,6 @@ _HALLUCINATION_EXACT = {
 def contains_arabic_text(text: str) -> bool:
     """Return True if text contains any character in the Arabic Unicode block."""
     return any("\u0600" <= ch <= "\u06FF" for ch in text)
-
-
-def _find_ffmpeg() -> str:
-    found = shutil.which("ffmpeg")
-    if found:
-        return found
-    if sys.platform == "win32":
-        winget_link = (
-            Path(os.environ.get("LOCALAPPDATA", ""))
-            / "Microsoft"
-            / "WinGet"
-            / "Links"
-            / "ffmpeg.exe"
-        )
-        if winget_link.is_file():
-            return str(winget_link)
-    raise FileNotFoundError("ffmpeg executable not found on PATH or WinGet Links.")
 
 
 def _is_hallucinated_segment(seg: Any, audio_rms: float) -> bool:
@@ -189,30 +171,23 @@ class BilingualWhisperSTT:
         if not audio_bytes:
             return np.empty(0, dtype=np.int16)
 
-        ffmpeg_exe = _find_ffmpeg()
-        cmd = [
-            ffmpeg_exe,
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            input_format,
-            "-i",
-            "pipe:0",
-            "-ar",
-            str(self.settings.MIC_SAMPLE_RATE),
-            "-ac",
-            "1",
-            "-f",
-            "s16le",
-            "pipe:1",
-        ]
-        proc = subprocess.run(cmd, input=audio_bytes, capture_output=True, check=False)
-        if proc.returncode != 0:
-            err = proc.stderr.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"ffmpeg failed decoding '{input_format}' audio: {err}")
-        return np.frombuffer(proc.stdout, dtype=np.int16).copy()
+        stdout = run_ffmpeg(
+            [
+                "-f",
+                input_format,
+                "-i",
+                "pipe:0",
+                "-ar",
+                str(self.settings.MIC_SAMPLE_RATE),
+                "-ac",
+                "1",
+                "-f",
+                "s16le",
+                "pipe:1",
+            ],
+            audio_bytes,
+        )
+        return np.frombuffer(stdout, dtype=np.int16).copy()
 
     def transcribe_audio_bytes(self, audio_bytes: bytes, input_format: str = "ogg") -> dict[str, Any]:
         """Decode compressed audio bytes via ffmpeg and transcribe to text + language metadata."""
