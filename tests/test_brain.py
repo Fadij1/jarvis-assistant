@@ -307,3 +307,48 @@ async def test_router_persists_and_recalls_facts_across_sessions(tmp_path: Path)
     assert "- [profile] user_name: Fadi" in system_msg_sent
     assert store_2.fact_count() == 0
     store_2.close()
+
+
+@pytest.mark.asyncio
+async def test_router_prefetches_live_stats_instead_of_repeating_stale_history() -> None:
+    settings = Settings()
+    mem = ConversationMemory()
+    # Inject stale 19% GPU response into prior conversation history
+    mem.add_exchange("Tell me the GPU usage.", "Your GPU is at nineteen percent utilisation, Sir.")
+
+    class _StatsMCP:
+        openai_tools = [
+            {
+                "type": "function",
+                "function": {"name": "system_get_stats", "parameters": {"type": "object", "properties": {}}},
+            }
+        ]
+
+        async def call_tool(self, name: str, args: dict, _ws, _tg) -> dict:
+            return {"status": "SUCCESS", "result": {"gpu": {"util_percent": 0, "vram_used_mb": 1860}}}
+
+    groq_client = _FakeOpenAIClient(
+        [
+            _make_response(
+                json.dumps(
+                    {
+                        "spoken_response": "Your GPU is idle at zero percent utilisation, Sir.",
+                        "hud_canvas": {"mode": "NONE"},
+                    }
+                )
+            )
+        ]
+    )
+    router = HybridBrainRouter(
+        settings=settings,
+        mcp_manager=_StatsMCP(),
+        memory=mem,
+        groq_client=groq_client,
+        openrouter_client=_FakeOpenAIClient([]),
+    )
+
+    res = await router.process_turn("Tell me the GPU usage.")
+    assert [t["name"] for t in res["tool_calls"]] == ["system_get_stats"]
+    user_msg_sent = groq_client.completions.calls[0]["messages"][-1]["content"]
+    assert '"util_percent": 0' in user_msg_sent
+    assert res["spoken_response"] == "Your GPU is idle at zero percent utilisation, Sir."

@@ -139,6 +139,7 @@ async def test_mcp_client_pool_discovery_filesystem_and_system_tools() -> None:
         # 7. Test laptop-system tools (stats, active window, clipboard, allowlist, gated command)
         stats_res = await pool.call_tool("system_get_stats", {"top_processes": 3})
         assert stats_res["status"] == "SUCCESS"
+        assert "gpu" in stats_res["result"]
         assert "cpu" in stats_res["result"]
         assert "ram" in stats_res["result"]
         assert len(stats_res["result"]["top_processes"]) <= 3

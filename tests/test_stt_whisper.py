@@ -109,3 +109,31 @@ def test_decode_audio_bytes_with_ffmpeg_wav_pipe() -> None:
     assert res["text"] == "check logs"
     assert stub.last_audio is not None
     assert len(stub.last_audio) == 3200
+
+
+def test_code_switched_low_confidence_english_retries_arabic_bilingual() -> None:
+    settings = Settings(_env_file=None)
+
+    class _CodeSwitchStubModel:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        def transcribe(self, _audio: np.ndarray, **kwargs):
+            self.calls.append(kwargs)
+            if kwargs.get("language") is None:
+                return iter([SimpleNamespace(text="Jarvis only el GPU", no_speech_prob=0.1, avg_logprob=-0.6)]), SimpleNamespace(
+                    language="en", language_probability=0.52
+                )
+            return iter([SimpleNamespace(text="يا جارفيس قولي الـ GPU usage", no_speech_prob=0.05, avg_logprob=-0.2)]), SimpleNamespace(
+                language="ar", language_probability=0.88
+            )
+
+    stub = _CodeSwitchStubModel()
+    stt = BilingualWhisperSTT(settings=settings, model=stub)
+    pcm = np.full(1600, 4000, dtype=np.int16)
+    res = stt.transcribe_pcm16(pcm)
+
+    assert len(stub.calls) == 2
+    assert res["text"] == "يا جارفيس قولي الـ GPU usage"
+    assert res["contains_arabic"] is True
+    assert res["detected_language"] == "ar"

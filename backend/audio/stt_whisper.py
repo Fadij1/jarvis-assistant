@@ -57,9 +57,14 @@ _register_cuda_dll_dirs()
 _ensure_single_gpu_visible()
 
 BILINGUAL_INITIAL_PROMPT = (
-    "Jarvis, يا جارفيس, الساعة كام دلوقتي, أنا بسأل الساعة كام, عامل إيه النهارده, إيه الأخبار, "
-    "اسمي فادي, افتح الـ workspace في Antigravity IDE, شوف الإيميلات في Gmail, "
-    "اعمل commit للـ code, عايز أعرف إيه اللي في الفولدر ده, Python, FastAPI, Next.js."
+    "Jarvis, يا جارفيس, قولي الـ GPU usage والـ CPU usage, الساعة كام دلوقتي, عامل إيه النهارده, "
+    "اسمي فادي, افتح الـ Chrome browser, شوف الـ memory, افتح الـ workspace في Antigravity IDE, "
+    "شوف الإيميلات في Gmail, اعمل commit للـ code, عايز أعرف إيه اللي في الفولدر ده, Python, FastAPI, Next.js."
+)
+
+CODE_SWITCH_HOTWORDS = (
+    "Jarvis, GPU, CPU, VRAM, RAM, memory, Chrome, Edge, Spotify, Antigravity, "
+    "workspace, folder, file, terminal, browser, Gmail, calendar, Windows"
 )
 
 _HALLUCINATION_EXACT = {
@@ -145,11 +150,12 @@ class BilingualWhisperSTT:
             language=None,
             multilingual=True,
             beam_size=self.beam_size,
-            best_of=1,
+            best_of=self.beam_size,
             temperature=0.0,
+            repetition_penalty=1.05,
             condition_on_previous_text=False,
-            without_timestamps=True,
             initial_prompt=BILINGUAL_INITIAL_PROMPT,
+            hotwords=CODE_SWITCH_HOTWORDS,
             vad_filter=False,
         )
 
@@ -157,24 +163,34 @@ class BilingualWhisperSTT:
         detected_lang = getattr(info, "language", None)
         lang_prob = float(getattr(info, "language_probability", 0.0) or 0.0)
 
-        # Restrict to Arabic or English: if Whisper guessed an unrelated language (e.g. 'fr'/'tr'),
-        # retry forced as Arabic so Egyptian Arabic phrases are never mis-decoded as French/Turkish.
-        if detected_lang not in ("en", "ar", None):
+        # Handle non-(en,ar) guesses OR uncertain English detections (often triggered when
+        # code-switched Egyptian Arabic speech starts with "Jarvis ..." or English nouns).
+        should_try_ar = (detected_lang not in ("en", "ar", None)) or (
+            detected_lang == "en" and lang_prob < 0.75
+        )
+        if should_try_ar:
             segments_ar, info_ar = self.model.transcribe(
                 audio_f32,
                 language="ar",
                 multilingual=False,
                 beam_size=self.beam_size,
-                best_of=1,
+                best_of=self.beam_size,
                 temperature=0.0,
+                repetition_penalty=1.05,
                 condition_on_previous_text=False,
-                without_timestamps=True,
                 initial_prompt=BILINGUAL_INITIAL_PROMPT,
+                hotwords=CODE_SWITCH_HOTWORDS,
                 vad_filter=False,
             )
-            seg_list = list(segments_ar)
-            detected_lang = getattr(info_ar, "language", "ar")
-            lang_prob = float(getattr(info_ar, "language_probability", lang_prob) or lang_prob)
+            ar_seg_list = list(segments_ar)
+            ar_text = " ".join(getattr(s, "text", "").strip() for s in ar_seg_list).strip()
+            en_text = " ".join(getattr(s, "text", "").strip() for s in seg_list).strip()
+            if detected_lang not in ("en", "ar", None) or (
+                ar_text and contains_arabic_text(ar_text) and not contains_arabic_text(en_text)
+            ):
+                seg_list = ar_seg_list
+                detected_lang = getattr(info_ar, "language", "ar")
+                lang_prob = float(getattr(info_ar, "language_probability", lang_prob) or lang_prob)
 
         text_parts: list[str] = []
         for seg in seg_list:

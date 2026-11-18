@@ -165,6 +165,7 @@ def test_antigravity_report_endpoint() -> None:
 def test_extract_command_after_wake() -> None:
     assert extract_command_after_wake("Jarvis, what time is it?") == (True, "what time is it?")
     assert extract_command_after_wake("يا جارفيس الساعة كام دلوقتي؟") == (True, "الساعة كام دلوقتي؟")
+    assert extract_command_after_wake("ياجارفيس الساعةكام دلوقتي؟") == (True, "الساعةكام دلوقتي؟")
     assert extract_command_after_wake("Jarvis") == (True, "")
     assert extract_command_after_wake("Let's talk about dinner") == (False, "")
 

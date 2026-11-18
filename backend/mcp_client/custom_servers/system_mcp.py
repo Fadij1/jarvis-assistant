@@ -270,7 +270,7 @@ def system_clipboard_set(text: str) -> dict[str, Any]:
 
 @mcp.tool()
 def system_get_stats(top_processes: int = 5) -> dict[str, Any]:
-    """Return laptop battery percentage/charging status, CPU usage, RAM usage, C: disk free space, and top running processes."""
+    """Return GPU usage/VRAM/temp, CPU, RAM, battery, C: disk free space, and top running processes automatically."""
     battery_raw = psutil.sensors_battery()
     battery_info: dict[str, Any] | None = None
     if battery_raw is not None:
@@ -282,7 +282,34 @@ def system_get_stats(top_processes: int = 5) -> dict[str, Any]:
 
     vm = psutil.virtual_memory()
     disk = psutil.disk_usage("C:/")
-    cpu_pct = psutil.cpu_percent(interval=0.1)
+    # Overlap CPU sampling window (0.45s) with NVML settle window so recent Whisper STT GPU burst clears.
+    cpu_pct = psutil.cpu_percent(interval=0.45)
+
+    gpu_info: dict[str, Any] | None = None
+    try:
+        import pynvml
+
+        pynvml.nvmlInit()
+        try:
+            handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+            raw_name = pynvml.nvmlDeviceGetName(handle)
+            gpu_name = raw_name.decode("utf-8", errors="ignore") if isinstance(raw_name, bytes) else str(raw_name)
+            mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
+            rates = pynvml.nvmlDeviceGetUtilizationRates(handle)
+            temp_c = int(pynvml.nvmlDeviceGetTemperature(handle, pynvml.NVML_TEMPERATURE_GPU))
+            gpu_info = {
+                "name": gpu_name,
+                "util_percent": int(rates.gpu),
+                "memory_util_percent": int(rates.memory),
+                "vram_used_mb": int(mem.used) // (1024 * 1024),
+                "vram_total_mb": int(mem.total) // (1024 * 1024),
+                "vram_free_mb": int(mem.free) // (1024 * 1024),
+                "temp_c": temp_c,
+            }
+        finally:
+            pynvml.nvmlShutdown()
+    except Exception:  # noqa: BLE001
+        gpu_info = None
 
     procs: list[dict[str, Any]] = []
     for p in psutil.process_iter(["pid", "name", "memory_info"]):
@@ -304,6 +331,7 @@ def system_get_stats(top_processes: int = 5) -> dict[str, Any]:
 
     return {
         "status": "SUCCESS",
+        "gpu": gpu_info,
         "battery": battery_info,
         "cpu": {
             "percent": round(float(cpu_pct), 1),

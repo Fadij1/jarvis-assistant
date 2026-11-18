@@ -223,3 +223,33 @@ async def test_wake_on_vad_captures_jarvis_without_openwakeword_hit() -> None:
     engine.process_pcm16_chunk(chunk, vad_prob=0.10)
     engine.process_pcm16_chunk(chunk, vad_prob=0.10)
     assert len(utterances) == 1
+
+
+@pytest.mark.asyncio
+async def test_quiet_mic_agc_normalizes_for_vad_and_wake_detection() -> None:
+    settings = Settings(_env_file=None, WAKE_WORD_THRESHOLD=0.35, VAD_SPEECH_THRESHOLD=0.22)
+    loop = asyncio.get_running_loop()
+    seen_peaks: list[int] = []
+
+    class _PeakInspectingOWW:
+        def predict(self, pcm: np.ndarray) -> dict[str, float]:
+            seen_peaks.append(int(np.max(np.abs(pcm))))
+            return {settings.WAKE_WORD_MODEL: 0.40}
+
+        def reset(self) -> None:
+            pass
+
+    wakes: list[float] = []
+    engine = WakeWordAndVADEngine(
+        settings=settings,
+        on_wake_detected=lambda s: wakes.append(s),
+        on_utterance_ready=lambda _p: None,
+        loop=loop,
+        wake_model=_PeakInspectingOWW(),
+        vad_model=_StubVAD(),
+    )
+    # Quiet conversational speech (~0.015 amplitude -> ~500 int16) gets AGC-boosted cleanly
+    quiet_chunk = np.full(1280, 500, dtype=np.int16)
+    engine.process_pcm16_chunk(quiet_chunk, vad_prob=0.24)
+    assert seen_peaks[0] > 3000
+    assert wakes == [0.40]

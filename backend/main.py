@@ -33,7 +33,9 @@ from backend.state_machine import AssistantState, EventType, JarvisStateMachine,
 logger = logging.getLogger(__name__)
 
 _WAKE_KEYWORD_RE = re.compile(
-    r"(?:hey\s+|hi\s+|يا\s+)?(?:\b(?:jarvis|jarves|garvis|jarfis)\b|جارفيس|جرفيس|جرفس|جورس|جارفز|جرافيس)",
+    r"(?:^|(?<=[\s,،.?!]))(?:hey\s+|hi\s+|يا\s*)?"
+    r"(?:\b(?:jarvis|jarves|garvis|jarfis|jervis|jarvus|jarvice)\b|"
+    r"جارفيس|جارفس|جرفيس|جرفس|جورس|جارفز|جرافيس|يارفيس|جيرفيس|شارفيس)",
     flags=re.IGNORECASE,
 )
 

@@ -68,8 +68,8 @@ class Settings(BaseSettings):
     MIC_CHANNELS: int = Field(default=1, ge=1, le=2)
     MIC_CHUNK_SAMPLES: int = Field(default=1280, ge=160)
     WAKE_WORD_MODEL: str = "hey_jarvis_v0.1"
-    WAKE_WORD_THRESHOLD: float = Field(default=0.55, ge=0.0, le=1.0)
-    VAD_SPEECH_THRESHOLD: float = Field(default=0.35, ge=0.0, le=1.0)
+    WAKE_WORD_THRESHOLD: float = Field(default=0.35, ge=0.0, le=1.0)
+    VAD_SPEECH_THRESHOLD: float = Field(default=0.22, ge=0.0, le=1.0)
     VAD_SILENCE_DURATION_MS: int = Field(default=250, ge=100, le=10000)
     MAX_UTTERANCE_SECONDS: int = Field(default=25, ge=2, le=120)
 
@@ -77,7 +77,7 @@ class Settings(BaseSettings):
     WHISPER_MODEL_SIZE: str = "deepdml/faster-whisper-large-v3-turbo-ct2"
     WHISPER_DEVICE: str = "cuda"
     WHISPER_COMPUTE_TYPE: str = "int8_float16"
-    WHISPER_BEAM_SIZE: int = Field(default=1, ge=1, le=10)
+    WHISPER_BEAM_SIZE: int = Field(default=2, ge=1, le=10)
 
     # TTS Output
     TTS_PRIMARY_PROVIDER: str = "edge-tts"

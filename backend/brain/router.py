@@ -36,6 +36,18 @@ _DIAGRAM_KEYWORDS = (
     "mermaid",
 )
 
+_LIVE_TELEMETRY_KEYWORDS = (
+    "gpu",
+    "vram",
+    "cpu",
+    "ram usage",
+    "memory usage",
+    "battery",
+    "disk space",
+    "system stats",
+    "graphics card",
+)
+
 GROQ_FALLBACK_MODELS = [
     "qwen/qwen3.8-27b",
     "openai/gpt-oss-20b",
@@ -49,11 +61,12 @@ OPENROUTER_FALLBACK_MODELS = [
 ]
 
 _TRANSLATION_SYSTEM_PROMPT = (
-    "You are an accurate Egyptian Arabic (Masri) and English translator. Translate the user's "
-    "spoken transcript into clear, natural English. Recognize common phonetic transcription quirks "
-    "(e.g. 'الساعة كام دلوقتي' / 'الساعة كامري' / 'ساكم دلوقتي' -> 'What time is it right now?', "
-    "'إزايك عامل إيه' -> 'How are you doing?'). Preserve all technical terms, folder names, and "
-    "app names (Antigravity, Gmail, WhatsApp). Output ONLY the English translation."
+    "You are an accurate Egyptian Arabic (Masri) + English code-switched translator. Translate the user's "
+    "spoken transcript into clear, natural English. Users frequently mix Egyptian Arabic grammar with "
+    "English technical/desktop words (e.g. 'Jarvis قولي الـ GPU usage كام' -> 'Jarvis, tell me what the GPU usage is', "
+    "'افتح الـ Chrome browser' -> 'Open the Chrome browser', 'شوف الـ memory' -> 'Check memory', "
+    "'الساعةكام' -> 'What time is it right now?', 'عاملايه' -> 'How are you doing?', 'ياجارفيس' -> 'Jarvis'). "
+    "Preserve all English technical terms, folder names, and app names verbatim. Output ONLY the English translation."
 )
 
 
@@ -203,6 +216,29 @@ class HybridBrainRouter:
         )
         tools = self._get_available_tools()
         executed_tools: list[dict[str, Any]] = []
+
+        # Fast-path live hardware telemetry: execute system_get_stats directly once so
+        # the LLM answers in a single hop with guaranteed fresh numbers (never stale history).
+        available_tool_names = {
+            t.get("function", {}).get("name") for t in (tools or []) if isinstance(t, dict)
+        }
+        lower_q = english_user_text.lower()
+        if "system_get_stats" in available_tool_names and any(
+            kw in lower_q for kw in _LIVE_TELEMETRY_KEYWORDS
+        ):
+            stats_res = await self._execute_mcp_tool(
+                "system_get_stats", {}, ws_broadcast_fn, telegram_notify_fn
+            )
+            executed_tools.append({"name": "system_get_stats", "arguments": {}, "result": stats_res})
+            messages[-1] = {
+                "role": "user",
+                "content": (
+                    f"{english_user_text}\n\n"
+                    f"[LIVE SYSTEM STATS FROM system_get_stats JUST EXECUTED — USE ONLY THESE NUMBERS]: "
+                    f"{json.dumps(stats_res, ensure_ascii=False)}"
+                ),
+            }
+
         backend_used = preferred_backend
         model_used = ""
         final_content = ""

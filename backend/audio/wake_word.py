@@ -81,6 +81,23 @@ class WakeWordAndVADEngine:
         self._awaiting_initial_speech = False
         self._initial_wait_ms = 0.0
         self.last_utterance_had_explicit_wake = False
+        self._agc_gain = 1.0
+
+    def _normalize_chunk(self, pcm: np.ndarray) -> np.ndarray:
+        """Apply smooth automatic gain control so quiet normal speech triggers VAD & wake word cleanly."""
+        peak = float(np.max(np.abs(pcm))) / 32768.0
+        if peak >= 0.004:
+            target_gain = min(12.0, max(1.0, 0.45 / peak))
+            # Fast attack for incoming quiet voice, gentle release so gain doesn't pump noise
+            alpha = 0.65 if target_gain >= self._agc_gain else 0.25
+            self._agc_gain = self._agc_gain + alpha * (target_gain - self._agc_gain)
+        else:
+            self._agc_gain = max(1.0, self._agc_gain * 0.85)
+
+        if self._agc_gain <= 1.05:
+            return pcm
+        boosted = np.clip(pcm.astype(np.float32) * self._agc_gain, -32768.0, 32767.0)
+        return boosted.astype(np.int16)
 
     @property
     def effective_wake_threshold(self) -> float:
@@ -135,9 +152,10 @@ class WakeWordAndVADEngine:
 
     def process_pcm16_chunk(self, pcm_int16: np.ndarray, vad_prob: float | None = None) -> float:
         """Process one 16 kHz mono int16 chunk through wake-word and VAD segmentation."""
-        pcm = np.asarray(pcm_int16, dtype=np.int16).reshape(-1)
-        if pcm.size == 0:
+        raw_pcm = np.asarray(pcm_int16, dtype=np.int16).reshape(-1)
+        if raw_pcm.size == 0:
             return 0.0
+        pcm = self._normalize_chunk(raw_pcm)
 
         prob = self.predict_vad_prob(pcm) if vad_prob is None else float(vad_prob)
 
@@ -150,7 +168,8 @@ class WakeWordAndVADEngine:
             self._last_wake_score = score
 
             recent_speech_vad = max(self._recent_vad_probs, default=0.0)
-            if score >= self.effective_wake_threshold and recent_speech_vad >= 0.35:
+            vad_gate = min(self.settings.VAD_SPEECH_THRESHOLD, 0.25)
+            if score >= self.effective_wake_threshold and recent_speech_vad >= vad_gate:
                 self.is_capturing_utterance = True
                 self.last_utterance_had_explicit_wake = True
                 self._speech_onset_frames = 0
