@@ -103,33 +103,34 @@ Target Platform: **Windows 11** | **NVIDIA GeForce RTX 4060 Laptop GPU (8.0 GB V
   - [x] Add optional subtle UI chimes (`generate_chime_mp3`: wake, confirm, complete, error)
 
 ### 1.5 Cloud LLM Orchestrator Brain, Prompts, Memory, Telemetry & Safety Gate
-- [ ] Implement `backend/brain/prompts.py`:
-  - [ ] Write `JARVIS_SYSTEM_PROMPT` enforcing Cairo personal-assistant persona, Egyptian Arabic (`العامية المصرية`) & Franco-Arabic comprehension, concise British English speech (`"Sir"`, `<3` sentences unless deep detail requested), no code generation by JARVIS itself (delegates coding to Antigravity IDE), and zero markdown tables/code blocks in `spoken_response`
-  - [ ] Define Pydantic schemas (`ChartSeries`, `ChartData`, `HudCanvasPayload`, `JarvisTurnOutput`) + robust JSON extraction/repair helper
-- [ ] Implement `backend/brain/vram_guard.py`:
-  - [ ] Initialize `pynvml` for GPU index 0 and implement `get_vram_status_mb()` (`total_mb`, `used_mb`, `free_mb`, GPU utilization/temp)
-  - [ ] Run async monitor loop every `3` seconds broadcasting `SYSTEM_METRICS` over WebSocket (telemetry-only, since no local Ollama model runs on GPU)
-- [ ] Implement `backend/brain/safety_gate.py`:
-  - [ ] Implement `PreExecutionSafetyGate(high_risk_tools, timeout_sec=120)` checking `HIGH_RISK_TOOLS` (`send_email`, `reply_email`, `delete_file`, `move_file`, `write_file`, `antigravity_run_command`, `system_lock_screen`, `system_run_command`, plus WhatsApp send tools if enabled)
-  - [ ] Implement `request_approval()` (`asyncio.Future`, `CONFIRMATION_REQUIRED` to HUD + Telegram, `CONFIRMATION_TIMEOUT_SECONDS`) and idempotent `resolve(request_id, approved)`
-- [ ] Implement shared conversation memory & context budgeting (in `backend/brain/router.py` or `backend/brain/memory.py`):
-  - [ ] Maintain unified sliding-window conversation history across Desktop HUD & Telegram channels
-  - [ ] Optional SQLite/JSON session persistence across restarts + `"reset conversation"` command
-- [ ] Implement `HybridBrainRouter` in `backend/brain/router.py`:
-  - [ ] Initialize `openai.AsyncOpenAI` clients for **Groq** (`GROQ_BASE_URL`, `GROQ_API_KEY`, `GROQ_MODEL`) and **OpenRouter** (`OPENROUTER_BASE_URL`, `OPENROUTER_API_KEY`, `OPENROUTER_MODEL`), plus optional `google.genai.Client`
-  - [ ] Implement `select_backend(stt_meta, user_text)`:
-    - [ ] Primary (`GROQ`): ultra-fast tool-calling & daily laptop orchestration (`qwen/qwen3.8-27b`)
-    - [ ] Complex Arabic / architecture / reasoning fallback (`OPENROUTER` or `GEMINI_FLASH`/`GEMINI_PRO`): when `contains_arabic` complex reasoning or `architecture`/`diagram` keywords appear, or on Groq rate-limit/error
-  - [ ] Implement OpenAI-compatible multi-turn tool-calling loop (`tools=[...]`, `tool_choice="auto"`, max-hop guard) dispatching via `mcp_manager.call_tool(...)`
-  - [ ] Parse final JSON response into `spoken_response` + `hud_canvas` and broadcast `VISUAL_CANVAS_UPDATE` when `mode != "NONE"`
+- [x] Implement `backend/brain/prompts.py`:
+  - [x] Write pure-English `JARVIS_SYSTEM_PROMPT` enforcing personal-assistant persona, English-only message input, concise British English speech (`"Sir"`, `<3` sentences unless deep detail requested), Antigravity coding delegation rule, and zero markdown tables/code blocks in `spoken_response`
+  - [x] Define Pydantic schemas (`ChartSeries`, `ChartData`, `HudCanvasPayload`, `JarvisTurnOutput`) + `<think>` stripper & JSON extraction/repair helper (`parse_jarvis_output`)
+- [x] Implement `backend/brain/vram_guard.py`:
+  - [x] Initialize `pynvml` for GPU index 0 and implement `get_vram_status_mb()` (`total_mb`, `used_mb`, `free_mb`, GPU utilization/temp, CPU/RAM via `psutil`)
+  - [x] Run async monitor loop every `3` seconds broadcasting `SYSTEM_METRICS` over WebSocket (telemetry-only, since no local Ollama model runs on GPU)
+- [x] Implement `backend/brain/safety_gate.py`:
+  - [x] Implement `PreExecutionSafetyGate(high_risk_tools, timeout_sec=120)` checking `HIGH_RISK_TOOLS` (`send_email`, `reply_email`, `delete_file`, `move_file`, `write_file`, `antigravity_run_command`, `system_lock_screen`, `system_run_command`, plus WhatsApp send tools if enabled)
+  - [x] Implement `request_approval()` (`asyncio.Future`, `CONFIRMATION_REQUIRED` to HUD + Telegram, `CONFIRMATION_TIMEOUT_SECONDS`) and idempotent `resolve(request_id, approved)`
+- [x] Implement shared conversation memory & persistent SQLite long-term memory (`backend/brain/memory.py`):
+  - [x] Maintain unified English-only sliding-window conversation history across Desktop HUD & Telegram channels
+  - [x] Persistent SQLite database (`PersistentMemoryStore` in `backend/data/jarvis_memory.db` via `MEMORY_DB_PATH`) saving `user_facts` across sessions (injected into `build_system_prompt()` and updated via zero-latency `memory_updates` / `forget_keys`) + `"reset conversation"` command (clears sliding window while keeping durable facts)
+- [x] Implement `HybridBrainRouter` in `backend/brain/router.py`:
+  - [x] Initialize `openai.AsyncOpenAI` clients for **Groq** (`GROQ_BASE_URL`, `GROQ_API_KEY`, `GROQ_MODEL`) and **OpenRouter** (`OPENROUTER_BASE_URL`, `OPENROUTER_API_KEY`, `OPENROUTER_MODEL`)
+  - [x] Enforce `ensure_english_input()` translating any Arabic input into English before reaching JARVIS's prompt or memory
+  - [x] Implement `select_backend(stt_meta, user_text)`:
+    - [x] Primary (`GROQ`): ultra-fast tool-calling & daily laptop orchestration (`qwen/qwen3.8-27b`)
+    - [x] Complex (>8 words Arabic) / architecture / diagram fallback (`OPENROUTER` `google/gemini-2.5-flash`) + automatic cross-provider error fallback
+  - [x] Implement OpenAI-compatible multi-turn tool-calling loop (`tools=[...]`, `tool_choice="auto"`, max-hop guard) dispatching via `mcp_manager.call_tool(...)`
+  - [x] Parse final JSON response into `spoken_response` + `hud_canvas` and broadcast `VISUAL_CANVAS_UPDATE` when `mode != "NONE"`
 
 ### 1.6 FastAPI Orchestrator, Antigravity Callback & WebSocket Hub (`backend/main.py`)
-- [ ] Implement `backend/main.py`:
-  - [ ] Configure FastAPI `lifespan` manager initializing `Settings`, `JarvisStateMachine`, `PreExecutionSafetyGate`, `MCPClientPool`, `VRAMGuard`, `BilingualWhisperSTT`, `JarvisTTSEngine`, `HybridBrainRouter`, `WakeWordAndVADEngine`, `MicStream`, and `TelegramBridge`
-  - [ ] Implement REST endpoints: `GET /health`, `GET /api/status`, `POST /api/mute`
-  - [ ] Implement `POST /api/antigravity/report` callback endpoint (or workspace summary watcher) so when Antigravity finishes a delegated task, JARVIS proactively speaks the summary back to you and pushes a HUD/Telegram notification
-  - [ ] Implement `WebSocket /ws/hud` hub handling outbound broadcasts and inbound HUD actions (`TRIGGER_LISTEN`, `TEXT_PROMPT`, `CONFIRM_RESPONSE`, `INTERRUPT_SPEECH`, `TOGGLE_MUTE`, `RESET_MEMORY`)
-  - [ ] **Phase 1 Verification:** Launch `uvicorn backend.main:app --port 8765`, say `"Hey Jarvis"`, and verify `faster-whisper` STT → Groq/OpenRouter tool orchestration → `en-GB-RyanNeural` spoken reply + word-boundary timestamps
+- [x] Implement `backend/main.py`:
+  - [x] Configure FastAPI `lifespan` manager initializing `Settings`, `JarvisStateMachine`, `PreExecutionSafetyGate`, `MCPClientPool`, `VRAMGuard`, `BilingualWhisperSTT`, `JarvisTTSEngine`, `HybridBrainRouter`, `WakeWordAndVADEngine`, `MicStream`, and `TelegramBridge`
+  - [x] Implement REST endpoints: `GET /health`, `GET /api/status`, `POST /api/mute`
+  - [x] Implement `POST /api/antigravity/report` callback endpoint (broadcasts `ANTIGRAVITY_REPORT`, logs to memory, and speaks summary aloud when `IDLE`)
+  - [x] Implement `WebSocket /ws/hud` hub with origin validation, outbound broadcasts, and inbound HUD actions (`TRIGGER_LISTEN`, `TEXT_PROMPT`, `CONFIRM_RESPONSE`, `INTERRUPT_SPEECH`, `TOGGLE_MUTE`, `RESET_MEMORY`)
+  - [x] **Phase 1 Verification:** Launch `uvicorn backend.main:app --port 8765`, say `"Jarvis"`, and verify `faster-whisper` STT → Groq/OpenRouter tool orchestration → neural TTS spoken reply + local persistent SQLite memory (`backend/data/jarvis_memory.db`)
 
 ---
 

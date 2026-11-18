@@ -1,10 +1,673 @@
-"""FastAPI application entrypoint, lifespan manager, and WebSocket HUD hub.
+"""FastAPI application entrypoint, orchestrator lifespan manager, and WebSocket HUD hub."""
 
-TODO: Implement FastAPI app, startup/shutdown lifecycle for audio pipeline,
-      MCP client pool, Telegram bridge, VRAM guard, and /ws/hud endpoint.
-"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import queue
+import re
+import threading
+from contextlib import asynccontextmanager
+from typing import Any
+from urllib.parse import urlparse
+
+import numpy as np
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel, Field
+
+from backend.audio.mic_stream import MicStream
+from backend.audio.stt_whisper import BilingualWhisperSTT, contains_arabic_text
+from backend.audio.tts_engine import JarvisTTSEngine
+from backend.audio.wake_word import WakeWordAndVADEngine
+from backend.brain.memory import ConversationMemory, PersistentMemoryStore
+from backend.brain.router import HybridBrainRouter
+from backend.brain.safety_gate import PreExecutionSafetyGate
+from backend.brain.vram_guard import VRAMGuard
+from backend.bridges.telegram_bot import TelegramBridge
+from backend.config import Settings, get_settings
+from backend.mcp_client.manager import MCPClientPool
+from backend.state_machine import AssistantState, EventType, JarvisStateMachine, StateEventEnvelope
+
+logger = logging.getLogger(__name__)
+
+_WAKE_KEYWORD_RE = re.compile(
+    r"(?:hey\s+|hi\s+|يا\s+)?(?:\b(?:jarvis|jarves|garvis|jarfis)\b|جارفيس|جرفيس|جرفس|جورس|جارفز|جرافيس)",
+    flags=re.IGNORECASE,
+)
 
 
-def create_app():
+def extract_command_after_wake(text: str) -> tuple[bool, str]:
+    """Return (has_wake_keyword, remainder_command) for VAD-captured utterances."""
+    clean = text.strip()
+    if not clean:
+        return False, ""
+    if not _WAKE_KEYWORD_RE.search(clean):
+        return False, ""
+    remainder = _WAKE_KEYWORD_RE.sub("", clean, count=1).lstrip(" ,.?!؟:-،\t\n").rstrip(" ,،\t\n")
+    return True, remainder
+
+
+class MuteRequest(BaseModel):
+    """Optional explicit mute toggle payload for POST /api/mute."""
+
+    muted: bool | None = None
+
+
+class AntigravityReportRequest(BaseModel):
+    """Completion report sent by Google Antigravity IDE upon finishing a delegated task."""
+
+    task_id: str | None = None
+    workspace: str = ""
+    status: str = "COMPLETED"
+    summary: str
+    changed_files: list[str] = Field(default_factory=list)
+    next_steps: str | None = None
+
+
+def _is_allowed_ws_origin(origin: str | None) -> bool:
+    """Allow native clients (no Origin), Tauri desktop origins, and localhost dev servers."""
+    if not origin:
+        return True
+    parsed = urlparse(origin)
+    if parsed.scheme == "tauri" and parsed.hostname == "localhost":
+        return True
+    if parsed.scheme in ("http", "https") and parsed.hostname in (
+        "localhost",
+        "127.0.0.1",
+        "tauri.localhost",
+    ):
+        return True
+    return False
+
+
+class JarvisOrchestrator:
+    """Coordinates audio capture, wake/VAD, CUDA STT, cloud LLM, TTS, MCP tools, and HUD WebSockets."""
+
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        *,
+        state_machine: JarvisStateMachine | None = None,
+        safety_gate: PreExecutionSafetyGate | None = None,
+        vram_guard: VRAMGuard | None = None,
+        memory: ConversationMemory | None = None,
+        fact_store: PersistentMemoryStore | None = None,
+        stt: Any | None = None,
+        tts: JarvisTTSEngine | None = None,
+        router: HybridBrainRouter | None = None,
+        mcp_pool: Any | None = None,
+        telegram_bridge: Any | None = None,
+        mic_stream: MicStream | None = None,
+        wake_engine: WakeWordAndVADEngine | None = None,
+        enable_audio: bool = True,
+        enable_gpu_stt: bool = True,
+        enable_vram_monitor: bool = True,
+    ) -> None:
+        self.settings = settings or get_settings()
+        self.state_machine = state_machine or JarvisStateMachine()
+        self.safety_gate = safety_gate or PreExecutionSafetyGate(
+            high_risk_tools=self.settings.HIGH_RISK_TOOLS,
+            timeout_sec=self.settings.CONFIRMATION_TIMEOUT_SECONDS,
+        )
+        self.vram_guard = vram_guard or VRAMGuard(self.settings)
+        self.fact_store = fact_store or PersistentMemoryStore(db_path=self.settings.MEMORY_DB_PATH)
+        self.memory = memory or ConversationMemory(
+            persist_path=self.settings.MEMORY_PERSIST_PATH,
+            store=self.fact_store,
+        )
+        self.tts = tts or JarvisTTSEngine(self.settings)
+
+        self._stt_override = stt
+        self.stt: Any = stt
+        self._router_override = router
+        self.router: HybridBrainRouter | None = router
+        self.mcp_pool: Any = mcp_pool
+        self.telegram_bridge: Any = telegram_bridge
+        self._mic_override = mic_stream
+        self.mic_stream: MicStream | None = mic_stream
+        self._wake_override = wake_engine
+        self.wake_engine: WakeWordAndVADEngine | None = wake_engine
+
+        self.enable_audio = enable_audio
+        self.enable_gpu_stt = enable_gpu_stt
+        self.enable_vram_monitor = enable_vram_monitor
+
+        self.ws_clients: set[WebSocket] = set()
+        self._ws_lock = asyncio.Lock()
+        self._turn_lock = asyncio.Lock()
+        self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._mcp_ready = False
+        self._telegram_ready = False
+
+        self._audio_queue: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=64)
+        self._audio_worker: threading.Thread | None = None
+        self._stop_audio_worker = threading.Event()
+
+    async def startup(self) -> None:
+        """Initialize orchestrator subsystems on FastAPI startup."""
+        backend_logger = logging.getLogger("backend")
+        if not backend_logger.handlers:
+            handler = logging.StreamHandler()
+            handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+            backend_logger.addHandler(handler)
+        backend_logger.setLevel(getattr(logging, self.settings.LOG_LEVEL, logging.INFO))
+
+        self._loop = asyncio.get_running_loop()
+        self.state_machine.subscribe(self._on_state_envelope)
+
+        for warning in self.settings.validate_startup_paths():
+            logger.warning(warning)
+
+        # Initialize optional Phase 2 MCP pool & Telegram bridge if implemented
+        active_mcp: Any = None
+        if self.mcp_pool is not None:
+            active_mcp = self.mcp_pool
+            self._mcp_ready = True
+        else:
+            try:
+                pool = MCPClientPool()
+                await pool.initialize()
+                self.mcp_pool = pool
+                active_mcp = pool
+                self._mcp_ready = True
+            except NotImplementedError:
+                logger.info("MCPClientPool not implemented yet; running in Phase 1 standalone mode.")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("MCPClientPool initialization failed: %s", exc)
+
+        if self._stt_override is None and self.enable_gpu_stt:
+            self.stt = await asyncio.to_thread(BilingualWhisperSTT, self.settings, local_files_only=True)
+
+        if self.router is None:
+            self.router = HybridBrainRouter(
+                settings=self.settings,
+                mcp_manager=active_mcp,
+                safety_gate=self.safety_gate,
+                memory=self.memory,
+                fact_store=self.fact_store,
+            )
+
+        if self.settings.telegram_enabled:
+            if self.telegram_bridge is not None:
+                self._telegram_ready = True
+            else:
+                try:
+                    tg = TelegramBridge()
+                    await tg.start()
+                    self.telegram_bridge = tg
+                    self._telegram_ready = True
+                except NotImplementedError:
+                    logger.info("TelegramBridge not implemented yet; skipping.")
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("TelegramBridge startup failed: %s", exc)
+
+        if self.enable_vram_monitor:
+            self.vram_guard.start(self.emit_ws_event, interval_sec=3.0)
+
+        if self.enable_audio:
+            await self._start_audio_pipeline()
+
+        if self.settings.TTS_PRIMARY_PROVIDER == "kokoro" or self.settings.TTS_FALLBACK_PROVIDER == "kokoro":
+            self._spawn_task(self._prewarm_kokoro())
+
+    async def _prewarm_kokoro(self) -> None:
+        try:
+            kokoro = await self.tts._get_kokoro()
+            async for _ in kokoro.create_stream(
+                "Ready.",
+                voice=self.settings.KOKORO_VOICE,
+                speed=1.0,
+                lang="en-gb",
+            ):
+                break
+            logger.info("Kokoro-82M TTS pre-warmed (%s).", self.settings.KOKORO_VOICE)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Kokoro pre-warm skipped: %s", exc)
+
+    async def shutdown(self) -> None:
+        """Gracefully stop background tasks, audio capture, VRAM guard, and bridges."""
+        self.tts.cancel()
+        self._stop_audio_worker.set()
+        with contextlib.suppress(queue.Full):
+            self._audio_queue.put_nowait(None)
+
+        if self.mic_stream is not None:
+            self.mic_stream.stop()
+        if self._audio_worker is not None and self._audio_worker.is_alive():
+            self._audio_worker.join(timeout=2.0)
+
+        for task in list(self._background_tasks):
+            task.cancel()
+        if self._background_tasks:
+            await asyncio.gather(*self._background_tasks, return_exceptions=True)
+
+        await self.vram_guard.stop()
+
+        if self._mcp_ready and self.mcp_pool is not None:
+            with contextlib.suppress(Exception):
+                await self.mcp_pool.close()
+        if self._telegram_ready and self.telegram_bridge is not None:
+            with contextlib.suppress(Exception):
+                await self.telegram_bridge.stop()
+
+        self.state_machine.unsubscribe(self._on_state_envelope)
+        with contextlib.suppress(Exception):
+            self.fact_store.close()
+
+    async def _start_audio_pipeline(self) -> None:
+        if self._loop is None:
+            return
+        if self.wake_engine is None:
+            self.wake_engine = await asyncio.to_thread(
+                WakeWordAndVADEngine,
+                self.settings,
+                self.handle_wake_detected,
+                self.handle_utterance_ready,
+                self._loop,
+                wake_on_vad=True,
+            )
+
+        self._stop_audio_worker.clear()
+        self._audio_worker = threading.Thread(
+            target=self._audio_worker_loop,
+            name="jarvis-wake-vad",
+            daemon=True,
+        )
+        self._audio_worker.start()
+
+        if self.mic_stream is None:
+            self.mic_stream = MicStream(
+                settings=self.settings,
+                on_audio_chunk=self._enqueue_audio_chunk,
+            )
+        self.mic_stream.start()
+
+    def _enqueue_audio_chunk(self, chunk: np.ndarray) -> None:
+        try:
+            self._audio_queue.put_nowait(chunk)
+        except queue.Full:
+            with contextlib.suppress(queue.Empty):
+                self._audio_queue.get_nowait()
+            with contextlib.suppress(queue.Full):
+                self._audio_queue.put_nowait(chunk)
+
+    def _audio_worker_loop(self) -> None:
+        while not self._stop_audio_worker.is_set():
+            try:
+                chunk = self._audio_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if chunk is None or self.wake_engine is None:
+                continue
+            try:
+                self.wake_engine.process_pcm16_chunk(chunk)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("WakeWordAndVADEngine chunk error: %s", exc)
+
+    async def emit_ws_event(self, event_name: str, payload: dict[str, Any]) -> None:
+        """Emit an event through the state machine to all connected HUD subscribers."""
+        await self.state_machine.emit_event(event_name, payload)
+
+    async def _on_state_envelope(self, envelope: StateEventEnvelope) -> None:
+        raw_json = envelope.to_json()
+        async with self._ws_lock:
+            clients = list(self.ws_clients)
+        if not clients:
+            return
+
+        stale: list[WebSocket] = []
+        for ws in clients:
+            try:
+                await ws.send_text(raw_json)
+            except Exception:  # noqa: BLE001
+                stale.append(ws)
+        if stale:
+            async with self._ws_lock:
+                for ws in stale:
+                    self.ws_clients.discard(ws)
+
+    async def _notify_telegram_confirm(self, payload: dict[str, Any]) -> None:
+        if self._telegram_ready and self.telegram_bridge is not None:
+            with contextlib.suppress(Exception):
+                await self.telegram_bridge.notify_confirmation(payload)
+
+    def _spawn_task(self, coro: Any) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
+
+    async def handle_wake_detected(self, score: float) -> None:
+        """React to wake-word trigger (transition IDLE/SPEAKING -> LISTENING)."""
+        logger.info("Wake word detected (score=%.3f, current_state=%s)", score, self.state_machine.state.value)
+        if self.state_machine.state == AssistantState.SPEAKING:
+            self.tts.cancel()
+            if self.wake_engine is not None:
+                self.wake_engine.set_speaking(False)
+            await self.state_machine.transition_to(
+                AssistantState.LISTENING,
+                {"wake_score": round(score, 3), "barge_in": True},
+            )
+        elif self.state_machine.state == AssistantState.IDLE:
+            await self.state_machine.transition_to(
+                AssistantState.LISTENING,
+                {"wake_score": round(score, 3)},
+            )
+
+        if not self.ws_clients:
+            self._spawn_task(self._play_wake_chime())
+
+    async def _play_wake_chime(self) -> None:
+        try:
+            chime = await asyncio.to_thread(self.tts.generate_chime_mp3, "wake")
+            await self.tts.play_audio_locally_async(chime, input_format="mp3")
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def handle_utterance_ready(self, pcm_int16: np.ndarray) -> None:
+        """Transcribe completed speech utterance, verify wake keyword if needed, and speak reply."""
+        explicit_wake = getattr(self.wake_engine, "last_utterance_had_explicit_wake", True)
+        async with self._turn_lock:
+            try:
+                if self.stt is None:
+                    raise RuntimeError("BilingualWhisperSTT is not initialized.")
+
+                if explicit_wake:
+                    if self.state_machine.state == AssistantState.LISTENING:
+                        await self.state_machine.transition_to(AssistantState.THINKING, {"source": "voice"})
+                    elif self.state_machine.state != AssistantState.THINKING:
+                        await self.state_machine.transition_to(
+                            AssistantState.THINKING, {"source": "voice"}, force=True
+                        )
+
+                stt_meta = await self.stt.transcribe_pcm16_async(pcm_int16)
+                logger.info("STT transcript (explicit_wake=%s): %s", explicit_wake, stt_meta)
+
+                user_text = (stt_meta.get("text") or "").strip()
+                if not user_text:
+                    if self.state_machine.state != AssistantState.IDLE:
+                        await self.state_machine.transition_to(
+                            AssistantState.IDLE, {"reason": "empty_transcript"}
+                        )
+                    return
+
+                if not explicit_wake:
+                    has_wake, remainder = extract_command_after_wake(user_text)
+                    if not has_wake:
+                        logger.debug("Ignored non-Jarvis speech: %r", user_text)
+                        return
+                    logger.info("Keyword wake detected ('Jarvis'): %r", user_text)
+                    if not remainder:
+                        await self.state_machine.transition_to(
+                            AssistantState.LISTENING, {"wake_keyword": "jarvis"}
+                        )
+                        if not self.ws_clients:
+                            self._spawn_task(self._play_wake_chime())
+                        if self.wake_engine is not None:
+                            self.wake_engine.trigger_manual_listen()
+                        return
+                    user_text = remainder
+                    stt_meta = {**stt_meta, "text": user_text}
+                    await self.state_machine.transition_to(AssistantState.THINKING, {"source": "voice"})
+
+                await self.state_machine.emit_event(EventType.TRANSCRIPT_FINAL, stt_meta)
+
+                if self.router is None:
+                    raise RuntimeError("HybridBrainRouter is not initialized.")
+
+                turn_res = await self.router.process_turn(
+                    user_text,
+                    stt_meta,
+                    source="voice",
+                    ws_broadcast_fn=self.emit_ws_event,
+                    telegram_notify_fn=self._notify_telegram_confirm,
+                )
+                await self._speak_response(turn_res["spoken_response"])
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Voice turn failed: %s", exc)
+                await self.state_machine.reset_to_idle(f"voice_error: {exc}")
+
+    async def handle_user_text(self, text: str, *, source: str = "hud_text") -> dict[str, Any]:
+        """Process a direct text prompt (from HUD or API) and speak/stream the response."""
+        clean = text.strip()
+        if not clean:
+            return {"spoken_response": "", "hud_canvas": {"mode": "NONE"}}
+
+        async with self._turn_lock:
+            try:
+                if self.state_machine.state == AssistantState.SPEAKING:
+                    self.tts.cancel()
+                    if self.wake_engine is not None:
+                        self.wake_engine.set_speaking(False)
+                    await self.state_machine.reset_to_idle("text_override")
+
+                if self.state_machine.state == AssistantState.IDLE:
+                    await self.state_machine.transition_to(AssistantState.THINKING, {"source": source})
+                else:
+                    await self.state_machine.transition_to(
+                        AssistantState.THINKING, {"source": source}, force=True
+                    )
+
+                stt_meta = {"text": clean, "contains_arabic": contains_arabic_text(clean), "source": source}
+                await self.state_machine.emit_event(EventType.TRANSCRIPT_FINAL, stt_meta)
+
+                if self.router is None:
+                    raise RuntimeError("HybridBrainRouter is not initialized.")
+
+                turn_res = await self.router.process_turn(
+                    clean,
+                    stt_meta,
+                    source=source,
+                    ws_broadcast_fn=self.emit_ws_event,
+                    telegram_notify_fn=self._notify_telegram_confirm,
+                )
+                await self._speak_response(turn_res["spoken_response"])
+                return turn_res
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Text turn failed: %s", exc)
+                await self.state_machine.reset_to_idle(f"text_error: {exc}")
+                raise
+
+    async def _speak_response(self, spoken_text: str) -> None:
+        if not spoken_text.strip():
+            await self.state_machine.reset_to_idle("empty_speech")
+            return
+
+        if self.state_machine.state != AssistantState.SPEAKING:
+            await self.state_machine.transition_to(
+                AssistantState.SPEAKING,
+                {"text": spoken_text},
+                force=self.state_machine.state not in (AssistantState.THINKING, AssistantState.EXECUTING_TOOL),
+            )
+
+        if self.wake_engine is not None:
+            self.wake_engine.set_speaking(True)
+
+        try:
+            async with self._ws_lock:
+                play_locally = len(self.ws_clients) == 0
+            logger.info("Speaking (%s): %s", "local+ws" if play_locally else "ws", spoken_text)
+            tts_summary = await self.tts.stream_to_hud(
+                spoken_text,
+                self.emit_ws_event,
+                play_locally=play_locally,
+            )
+            logger.info("TTS finished: %s", tts_summary)
+        finally:
+            if self.wake_engine is not None:
+                self.wake_engine.set_speaking(False)
+
+        if self.state_machine.state == AssistantState.SPEAKING:
+            await self.state_machine.transition_to(AssistantState.IDLE)
+
+    async def handle_hud_message(self, raw_message: str) -> None:
+        """Process inbound JSON commands sent from the HUD over /ws/hud."""
+        try:
+            msg = json.loads(raw_message)
+        except json.JSONDecodeError:
+            logger.debug("Ignored invalid JSON over /ws/hud: %r", raw_message)
+            return
+
+        action = str(msg.get("action") or msg.get("event") or "").upper()
+        payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else msg
+
+        if action == "TRIGGER_LISTEN":
+            if self.state_machine.state == AssistantState.SPEAKING:
+                self.tts.cancel()
+                if self.wake_engine is not None:
+                    self.wake_engine.set_speaking(False)
+                await self.state_machine.transition_to(AssistantState.LISTENING, {"source": "hud_hotkey"})
+            elif self.state_machine.state == AssistantState.IDLE:
+                await self.state_machine.transition_to(AssistantState.LISTENING, {"source": "hud_hotkey"})
+            if self.wake_engine is not None:
+                self.wake_engine.trigger_manual_listen()
+
+        elif action == "TEXT_PROMPT":
+            text = str(payload.get("text", "")).strip()
+            if text:
+                self._spawn_task(self.handle_user_text(text, source="hud_text"))
+
+        elif action == "CONFIRM_RESPONSE":
+            req_id = str(payload.get("request_id", ""))
+            approved = bool(payload.get("approved", False))
+            self.safety_gate.resolve(req_id, approved)
+
+        elif action == "INTERRUPT_SPEECH":
+            self.tts.cancel()
+            if self.wake_engine is not None:
+                self.wake_engine.set_speaking(False)
+            if self.state_machine.state == AssistantState.SPEAKING:
+                await self.state_machine.transition_to(AssistantState.IDLE, {"reason": "interrupted"})
+
+        elif action == "TOGGLE_MUTE":
+            muted_val = payload.get("muted") if "muted" in payload else None
+            new_muted = self.set_mic_muted(muted_val)
+            await self.emit_ws_event("TOOL_STATUS", {"tool": "microphone", "muted": new_muted})
+
+        elif action == "RESET_MEMORY":
+            self.memory.clear()
+            await self.emit_ws_event("TOOL_STATUS", {"tool": "memory", "status": "cleared"})
+
+    def set_mic_muted(self, muted: bool | None = None) -> bool:
+        """Toggle or explicitly set microphone mute state."""
+        if self.mic_stream is None:
+            return False
+        if muted is None:
+            return self.mic_stream.toggle_mute()
+        return self.mic_stream.set_muted(bool(muted))
+
+    async def handle_antigravity_report(self, report: AntigravityReportRequest) -> dict[str, Any]:
+        """Broadcast an Antigravity task report, record it to memory, and speak it if idle."""
+        payload = report.model_dump(mode="json")
+        await self.emit_ws_event(EventType.ANTIGRAVITY_REPORT.value, payload)
+
+        workspace_label = report.workspace or "the project"
+        self.memory.add_exchange(
+            f"Antigravity IDE status update for {workspace_label}.",
+            report.summary,
+            source="antigravity",
+        )
+
+        spoken_now = False
+        if self.state_machine.state == AssistantState.IDLE and not self._turn_lock.locked():
+            spoken_now = True
+            self._spawn_task(self._speak_antigravity_summary(report.summary))
+
+        return {"status": "RECEIVED", "spoken": spoken_now, "ws_clients": len(self.ws_clients)}
+
+    async def _speak_antigravity_summary(self, summary: str) -> None:
+        async with self._turn_lock:
+            try:
+                await self._speak_response(summary)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed speaking Antigravity summary: %s", exc)
+                await self.state_machine.reset_to_idle("antigravity_speech_error")
+
+
+def create_app(orchestrator: JarvisOrchestrator | None = None) -> FastAPI:
     """Create and configure the FastAPI orchestrator application."""
-    raise NotImplementedError("TODO: Implement FastAPI orchestrator in backend/main.py")
+    orch = orchestrator or JarvisOrchestrator()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        await orch.startup()
+        try:
+            yield
+        finally:
+            await orch.shutdown()
+
+    fastapi_app = FastAPI(
+        title="J.A.R.V.I.S. Orchestrator",
+        version="1.0.0",
+        lifespan=lifespan,
+    )
+    fastapi_app.state.orchestrator = orch
+
+    @fastapi_app.get("/health")
+    async def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "state": orch.state_machine.state.value,
+            "ws_clients": len(orch.ws_clients),
+        }
+
+    @fastapi_app.get("/api/status")
+    async def api_status() -> dict[str, Any]:
+        return {
+            "state": orch.state_machine.state.value,
+            "muted": orch.mic_stream.muted if orch.mic_stream is not None else False,
+            "mic_device": orch.mic_stream.active_device if orch.mic_stream is not None else None,
+            "mic_samplerate": orch.mic_stream.active_samplerate if orch.mic_stream is not None else None,
+            "ws_clients": len(orch.ws_clients),
+            "mcp_ready": orch._mcp_ready,
+            "telegram_ready": orch._telegram_ready,
+            "vram": orch.vram_guard.get_vram_status_mb(),
+            "persistent_facts_count": orch.fact_store.fact_count(),
+            "config": orch.settings.safe_summary(),
+        }
+
+    @fastapi_app.post("/api/mute")
+    async def api_mute(body: MuteRequest | None = None) -> dict[str, bool]:
+        new_muted = orch.set_mic_muted(body.muted if body is not None else None)
+        await orch.emit_ws_event("TOOL_STATUS", {"tool": "microphone", "muted": new_muted})
+        return {"muted": new_muted}
+
+    @fastapi_app.post("/api/antigravity/report")
+    async def api_antigravity_report(report: AntigravityReportRequest) -> dict[str, Any]:
+        return await orch.handle_antigravity_report(report)
+
+    @fastapi_app.websocket("/ws/hud")
+    async def ws_hud(websocket: WebSocket) -> None:
+        origin = websocket.headers.get("origin")
+        if not _is_allowed_ws_origin(origin):
+            await websocket.close(code=1008)
+            return
+
+        await websocket.accept()
+        async with orch._ws_lock:
+            orch.ws_clients.add(websocket)
+
+        try:
+            initial = StateEventEnvelope(
+                event=EventType.STATE_CHANGE,
+                state=orch.state_machine.state,
+                payload={"connected": True},
+            )
+            await websocket.send_text(initial.to_json())
+
+            while True:
+                raw_msg = await websocket.receive_text()
+                await orch.handle_hud_message(raw_msg)
+        except WebSocketDisconnect:
+            pass
+        finally:
+            async with orch._ws_lock:
+                orch.ws_clients.discard(websocket)
+
+    return fastapi_app
+
+
+app = create_app()

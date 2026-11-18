@@ -140,6 +140,28 @@ async def test_wake_word_vad_gating_preroll_and_silence_hangover() -> None:
 
 
 @pytest.mark.asyncio
+async def test_wake_word_triggers_when_peak_arrives_one_frame_after_speech() -> None:
+    settings = Settings(_env_file=None, VAD_SILENCE_DURATION_MS=160)
+    loop = asyncio.get_running_loop()
+    wakes: list[float] = []
+
+    engine = WakeWordAndVADEngine(
+        settings=settings,
+        on_wake_detected=lambda s: wakes.append(s),
+        on_utterance_ready=lambda _p: None,
+        loop=loop,
+        wake_model=_StubWakeModel([0.10, 0.96]),
+        vad_model=_StubVAD(),
+    )
+    chunk = np.ones(1280, dtype=np.int16)
+    # Chunk 1 has strong speech VAD; Chunk 2 (when OWW emits 0.96) has trailing low VAD
+    engine.process_pcm16_chunk(chunk, vad_prob=0.92)
+    engine.process_pcm16_chunk(chunk, vad_prob=0.05)
+    assert wakes == [0.96]
+    assert engine.is_capturing_utterance
+
+
+@pytest.mark.asyncio
 async def test_barge_in_threshold_and_manual_trigger_cancel() -> None:
     settings = Settings(_env_file=None, WAKE_WORD_THRESHOLD=0.55)
     loop = asyncio.get_running_loop()
@@ -173,3 +195,31 @@ async def test_barge_in_threshold_and_manual_trigger_cancel() -> None:
     assert engine.is_capturing_utterance
     engine.cancel_utterance()
     assert utterances == []
+
+
+@pytest.mark.asyncio
+async def test_wake_on_vad_captures_jarvis_without_openwakeword_hit() -> None:
+    settings = Settings(_env_file=None, VAD_SILENCE_DURATION_MS=160)
+    loop = asyncio.get_running_loop()
+    utterances: list[np.ndarray] = []
+
+    engine = WakeWordAndVADEngine(
+        settings=settings,
+        on_wake_detected=lambda _s: None,
+        on_utterance_ready=lambda p: utterances.append(p),
+        loop=loop,
+        wake_model=_StubWakeModel([0.05, 0.05, 0.05, 0.05, 0.05]),
+        vad_model=_StubVAD(),
+        wake_on_vad=True,
+    )
+    chunk = np.ones(1280, dtype=np.int16)
+    # 2 consecutive speech frames trigger VAD capture even when OWW score is 0.05
+    engine.process_pcm16_chunk(chunk, vad_prob=0.80)
+    assert not engine.is_capturing_utterance
+    engine.process_pcm16_chunk(chunk, vad_prob=0.85)
+    assert engine.is_capturing_utterance
+    assert engine.last_utterance_had_explicit_wake is False
+
+    engine.process_pcm16_chunk(chunk, vad_prob=0.10)
+    engine.process_pcm16_chunk(chunk, vad_prob=0.10)
+    assert len(utterances) == 1

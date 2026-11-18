@@ -34,12 +34,14 @@ class WakeWordAndVADEngine:
         wake_model: Any | None = None,
         vad_model: Any | None = None,
         barge_in_cooldown_sec: float = 0.4,
+        wake_on_vad: bool = False,
     ) -> None:
         self.settings = settings
         self.on_wake_detected = on_wake_detected
         self.on_utterance_ready = on_utterance_ready
         self.loop = loop
         self.barge_in_cooldown_sec = barge_in_cooldown_sec
+        self.wake_on_vad = wake_on_vad
 
         if wake_model is not None:
             self.oww = wake_model
@@ -65,8 +67,9 @@ class WakeWordAndVADEngine:
 
             self.vad = VAD(n_threads=1)
 
-        # ~1.0 second pre-roll buffer (12 chunks x 80 ms @ 16 kHz = 0.96 s)
-        self.preroll_buffer: collections.deque[np.ndarray] = collections.deque(maxlen=12)
+        # ~0.4 second pre-roll buffer (5 chunks x 80 ms @ 16 kHz = 400 ms)
+        self.preroll_buffer: collections.deque[np.ndarray] = collections.deque(maxlen=5)
+        self._recent_vad_probs: collections.deque[float] = collections.deque(maxlen=12)
         self.active_utterance: list[np.ndarray] = []
         self.is_capturing_utterance = False
         self.silence_ms = 0.0
@@ -74,6 +77,10 @@ class WakeWordAndVADEngine:
         self._is_speaking = False
         self._speaking_ended_at = 0.0
         self._last_wake_score = 0.0
+        self._speech_onset_frames = 0
+        self._awaiting_initial_speech = False
+        self._initial_wait_ms = 0.0
+        self.last_utterance_had_explicit_wake = False
 
     @property
     def effective_wake_threshold(self) -> float:
@@ -98,6 +105,10 @@ class WakeWordAndVADEngine:
         if self.is_capturing_utterance:
             return
         self.is_capturing_utterance = True
+        self.last_utterance_had_explicit_wake = True
+        self._awaiting_initial_speech = True
+        self._initial_wait_ms = 0.0
+        self._speech_onset_frames = 0
         self.silence_ms = 0.0
         self.active_utterance = list(self.preroll_buffer)
         self.oww.reset()
@@ -105,8 +116,13 @@ class WakeWordAndVADEngine:
     def cancel_utterance(self) -> None:
         """Abort the current utterance capture without emitting on_utterance_ready."""
         self.is_capturing_utterance = False
+        self.last_utterance_had_explicit_wake = False
+        self._awaiting_initial_speech = False
+        self._initial_wait_ms = 0.0
+        self._speech_onset_frames = 0
         self.silence_ms = 0.0
         self.active_utterance = []
+        self._recent_vad_probs.clear()
         self.oww.reset()
         if hasattr(self.vad, "reset_states"):
             self.vad.reset_states()
@@ -127,22 +143,56 @@ class WakeWordAndVADEngine:
 
         if not self.is_capturing_utterance:
             self.preroll_buffer.append(pcm.copy())
+            self._recent_vad_probs.append(prob)
             raw_prediction = self.oww.predict(pcm)
             prediction = raw_prediction[0] if isinstance(raw_prediction, tuple) else raw_prediction
             score = float(prediction.get(self.settings.WAKE_WORD_MODEL, 0.0))
             self._last_wake_score = score
 
-            if score >= self.effective_wake_threshold and prob >= 0.35:
+            recent_speech_vad = max(self._recent_vad_probs, default=0.0)
+            if score >= self.effective_wake_threshold and recent_speech_vad >= 0.35:
                 self.is_capturing_utterance = True
+                self.last_utterance_had_explicit_wake = True
+                self._speech_onset_frames = 0
                 self.silence_ms = 0.0
                 self.active_utterance = list(self.preroll_buffer)
+                self._recent_vad_probs.clear()
                 self.oww.reset()
                 self._dispatch_callback(self.on_wake_detected, score)
+                return score
+
+            in_cooldown = (
+                self._speaking_ended_at > 0.0
+                and (time.monotonic() - self._speaking_ended_at) < self.barge_in_cooldown_sec
+            )
+            if self.wake_on_vad and not self._is_speaking and not in_cooldown:
+                if prob >= self.settings.VAD_SPEECH_THRESHOLD:
+                    self._speech_onset_frames += 1
+                else:
+                    self._speech_onset_frames = 0
+                if self._speech_onset_frames >= 2:
+                    self.is_capturing_utterance = True
+                    self.last_utterance_had_explicit_wake = False
+                    self._speech_onset_frames = 0
+                    self.silence_ms = 0.0
+                    self.active_utterance = list(self.preroll_buffer)
+                    self._recent_vad_probs.clear()
+                    self.oww.reset()
             return score
 
         self.active_utterance.append(pcm.copy())
         chunk_duration_ms = (len(pcm) / self.settings.MIC_SAMPLE_RATE) * 1000.0
-        if prob < self.settings.VAD_SPEECH_THRESHOLD:
+        if self._awaiting_initial_speech:
+            if prob >= self.settings.VAD_SPEECH_THRESHOLD:
+                self._awaiting_initial_speech = False
+                self.silence_ms = 0.0
+            else:
+                self._initial_wait_ms += chunk_duration_ms
+                if self._initial_wait_ms >= 2500.0:
+                    # Timed out waiting for follow-up speech after bare wake chime
+                    self.cancel_utterance()
+                    return self._last_wake_score
+        elif prob < self.settings.VAD_SPEECH_THRESHOLD:
             self.silence_ms += chunk_duration_ms
         else:
             self.silence_ms = 0.0
@@ -150,13 +200,16 @@ class WakeWordAndVADEngine:
         total_samples = sum(len(chunk) for chunk in self.active_utterance)
         total_seconds = total_samples / self.settings.MIC_SAMPLE_RATE
         if (
-            self.silence_ms >= self.settings.VAD_SILENCE_DURATION_MS
+            (not self._awaiting_initial_speech and self.silence_ms >= self.settings.VAD_SILENCE_DURATION_MS)
             or total_seconds >= self.settings.MAX_UTTERANCE_SECONDS
         ):
             full_pcm = np.concatenate(self.active_utterance, axis=0)
             self.is_capturing_utterance = False
+            self._awaiting_initial_speech = False
+            self._initial_wait_ms = 0.0
             self.silence_ms = 0.0
             self.active_utterance = []
+            self._recent_vad_probs.clear()
             self.oww.reset()
             if hasattr(self.vad, "reset_states"):
                 self.vad.reset_states()

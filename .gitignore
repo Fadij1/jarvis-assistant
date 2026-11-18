@@ -31,6 +31,7 @@ services/whatsapp-mcp/whatsapp-bridge/store/
 *.sqlite3
 
 # Logs & OS / Tooling
+backend/data/
 *.log
 .DS_Store
 Thumbs.db

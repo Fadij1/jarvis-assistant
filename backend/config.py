@@ -69,15 +69,15 @@ class Settings(BaseSettings):
     MIC_CHUNK_SAMPLES: int = Field(default=1280, ge=160)
     WAKE_WORD_MODEL: str = "hey_jarvis_v0.1"
     WAKE_WORD_THRESHOLD: float = Field(default=0.55, ge=0.0, le=1.0)
-    VAD_SPEECH_THRESHOLD: float = Field(default=0.50, ge=0.0, le=1.0)
-    VAD_SILENCE_DURATION_MS: int = Field(default=850, ge=100, le=10000)
+    VAD_SPEECH_THRESHOLD: float = Field(default=0.35, ge=0.0, le=1.0)
+    VAD_SILENCE_DURATION_MS: int = Field(default=400, ge=100, le=10000)
     MAX_UTTERANCE_SECONDS: int = Field(default=25, ge=2, le=120)
 
     # Faster-Whisper STT
     WHISPER_MODEL_SIZE: str = "deepdml/faster-whisper-large-v3-turbo-ct2"
     WHISPER_DEVICE: str = "cuda"
     WHISPER_COMPUTE_TYPE: str = "int8_float16"
-    WHISPER_BEAM_SIZE: int = Field(default=3, ge=1, le=10)
+    WHISPER_BEAM_SIZE: int = Field(default=1, ge=1, le=10)
 
     # TTS Output
     TTS_PRIMARY_PROVIDER: str = "edge-tts"
@@ -136,6 +136,10 @@ class Settings(BaseSettings):
     GOOGLE_CREDENTIALS_PATH: Path = REPO_ROOT / "backend" / "credentials" / "google_oauth_client.json"
     GOOGLE_TOKEN_PATH: Path = REPO_ROOT / "backend" / "credentials" / "google_token.json"
 
+    # Memory Persistence
+    MEMORY_PERSIST_PATH: Path = REPO_ROOT / "backend" / "data" / "conversation_memory.json"
+    MEMORY_DB_PATH: Path = REPO_ROOT / "backend" / "data" / "jarvis_memory.db"
+
     # Google Antigravity IDE
     ANTIGRAVITY_BIN_PATH: Path = Path("D:/Antigravity/bin/antigravity.cmd")
     ANTIGRAVITY_LOG_DIR: Path = Path("C:/Users/fadij/AppData/Roaming/Antigravity/logs")
@@ -160,6 +164,8 @@ class Settings(BaseSettings):
     @field_validator(
         "KOKORO_MODEL_PATH",
         "KOKORO_VOICES_PATH",
+        "MEMORY_PERSIST_PATH",
+        "MEMORY_DB_PATH",
         "GOOGLE_CREDENTIALS_PATH",
         "GOOGLE_TOKEN_PATH",
         "ANTIGRAVITY_BIN_PATH",
@@ -226,6 +232,7 @@ class Settings(BaseSettings):
             "telegram_enabled": self.telegram_enabled,
             "allowlisted_folders": [str(p) for p in self.ALLOWLISTED_FOLDERS],
             "high_risk_tools": list(self.HIGH_RISK_TOOLS),
+            "memory_db_path": str(self.MEMORY_DB_PATH),
             "antigravity_bin_path": str(self.ANTIGRAVITY_BIN_PATH),
         }
 

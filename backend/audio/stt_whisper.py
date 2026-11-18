@@ -57,9 +57,9 @@ _register_cuda_dll_dirs()
 _ensure_single_gpu_visible()
 
 BILINGUAL_INITIAL_PROMPT = (
-    "Jarvis, يا جارفيس, افتح الـ workspace في Antigravity IDE, "
-    "شوف الإيميلات في Gmail, اعمل commit للـ code, "
-    "عايز أعرف إيه اللي في الفولدر ده, Python, FastAPI, Next.js, Three.js, Docker."
+    "Jarvis, يا جارفيس, الساعة كام دلوقتي, أنا بسأل الساعة كام, عامل إيه النهارده, إيه الأخبار, "
+    "اسمي فادي, افتح الـ workspace في Antigravity IDE, شوف الإيميلات في Gmail, "
+    "اعمل commit للـ code, عايز أعرف إيه اللي في الفولدر ده, Python, FastAPI, Next.js."
 )
 
 _HALLUCINATION_EXACT = {
@@ -133,21 +133,49 @@ class BilingualWhisperSTT:
         audio_f32 = pcm.astype(np.float32) / 32768.0
         audio_rms = float(np.sqrt(np.mean(audio_f32 * audio_f32)))
 
+        # Automatic gain normalization for quiet laptop microphones so speech consonants
+        # stay clear for Whisper without amplifying pure ambient room noise.
+        peak = float(np.max(np.abs(audio_f32)))
+        if 0.004 < peak < 0.65:
+            gain = min(12.0, 0.65 / peak)
+            audio_f32 = np.clip(audio_f32 * gain, -1.0, 1.0)
+
         segments, info = self.model.transcribe(
             audio_f32,
             language=None,
             multilingual=True,
             beam_size=self.beam_size,
-            best_of=3,
+            best_of=1,
             temperature=0.0,
             condition_on_previous_text=False,
             initial_prompt=BILINGUAL_INITIAL_PROMPT,
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 400, "speech_pad_ms": 200},
+            vad_filter=False,
         )
 
+        seg_list = list(segments)
+        detected_lang = getattr(info, "language", None)
+        lang_prob = float(getattr(info, "language_probability", 0.0) or 0.0)
+
+        # Restrict to Arabic or English: if Whisper guessed an unrelated language (e.g. 'fr'/'tr'),
+        # retry forced as Arabic so Egyptian Arabic phrases are never mis-decoded as French/Turkish.
+        if detected_lang not in ("en", "ar", None):
+            segments_ar, info_ar = self.model.transcribe(
+                audio_f32,
+                language="ar",
+                multilingual=False,
+                beam_size=self.beam_size,
+                best_of=1,
+                temperature=0.0,
+                condition_on_previous_text=False,
+                initial_prompt=BILINGUAL_INITIAL_PROMPT,
+                vad_filter=False,
+            )
+            seg_list = list(segments_ar)
+            detected_lang = getattr(info_ar, "language", "ar")
+            lang_prob = float(getattr(info_ar, "language_probability", lang_prob) or lang_prob)
+
         text_parts: list[str] = []
-        for seg in segments:
+        for seg in seg_list:
             if not _is_hallucinated_segment(seg, audio_rms):
                 text_parts.append(seg.text.strip())
 
@@ -157,8 +185,8 @@ class BilingualWhisperSTT:
 
         return {
             "text": full_text,
-            "detected_language": getattr(info, "language", None),
-            "language_probability": round(float(getattr(info, "language_probability", 0.0) or 0.0), 3),
+            "detected_language": detected_lang,
+            "language_probability": round(lang_prob, 3),
             "contains_arabic": contains_arabic_text(full_text),
         }
 
