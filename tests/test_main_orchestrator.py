@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 
+import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
@@ -165,3 +167,81 @@ def test_extract_command_after_wake() -> None:
     assert extract_command_after_wake("يا جارفيس الساعة كام دلوقتي؟") == (True, "الساعة كام دلوقتي؟")
     assert extract_command_after_wake("Jarvis") == (True, "")
     assert extract_command_after_wake("Let's talk about dinner") == (False, "")
+
+
+@pytest.mark.asyncio
+async def test_interrupt_during_thinking_by_wake_and_keyword() -> None:
+    from backend.state_machine import AssistantState
+
+    turn1_started = asyncio.Event()
+    release_turn1 = asyncio.Event()
+    prompts_seen: list[str] = []
+
+    class _SlowThenFastRouter:
+        async def process_turn(self, user_text: str, _stt_meta=None, **_kwargs) -> dict:
+            prompts_seen.append(user_text)
+            if "slow" in user_text.lower():
+                turn1_started.set()
+                await release_turn1.wait()
+            return {
+                "english_user_text": user_text,
+                "spoken_response": f"Answered: {user_text}",
+                "hud_canvas": {"mode": "NONE"},
+                "backend_used": "GROQ",
+                "model_used": "qwen/qwen3.8-27b",
+                "tool_calls": [],
+            }
+
+    class _StubSTT:
+        async def transcribe_pcm16_async(self, _pcm) -> dict:
+            return {"text": "Jarvis what is the time", "contains_arabic": False}
+
+    class _StubWakeEngine:
+        last_utterance_had_explicit_wake = False
+
+        def set_speaking(self, _flag: bool) -> None:
+            pass
+
+        def trigger_manual_listen(self) -> None:
+            pass
+
+    settings = Settings()
+    fake_tts = _FakeTTS()
+    fact_store = PersistentMemoryStore()
+    orch = JarvisOrchestrator(
+        settings=settings,
+        memory=ConversationMemory(store=fact_store),
+        fact_store=fact_store,
+        stt=_StubSTT(),
+        wake_engine=_StubWakeEngine(),  # type: ignore[arg-type]
+        tts=fake_tts,  # type: ignore[arg-type]
+        router=_SlowThenFastRouter(),  # type: ignore[arg-type]
+        mcp_pool=_FakeMCPPool(),
+        enable_audio=False,
+        enable_gpu_stt=False,
+        enable_vram_monitor=False,
+    )
+
+    # 1. Start slow turn (enters THINKING)
+    slow_task = asyncio.create_task(orch.handle_user_text("slow query"))
+    await asyncio.wait_for(turn1_started.wait(), timeout=2.0)
+    assert orch.state_machine.state == AssistantState.THINKING
+
+    # 2. Saying "Jarvis what is the time" while THINKING interrupts turn 1 and handles new prompt
+    await orch.handle_utterance_ready(np.zeros(1600, dtype=np.int16))
+    await asyncio.gather(slow_task, return_exceptions=True)
+
+    assert prompts_seen == ["slow query", "what is the time"]
+    assert orch.state_machine.state == AssistantState.IDLE
+
+    # 3. Direct wake callback during THINKING transitions immediately to LISTENING
+    release_turn1.clear()
+    turn1_started.clear()
+    slow_task2 = asyncio.create_task(orch.handle_user_text("another slow query"))
+    await asyncio.wait_for(turn1_started.wait(), timeout=2.0)
+    assert orch.state_machine.state == AssistantState.THINKING
+
+    await orch.handle_wake_detected(0.9)
+    assert orch.state_machine.state == AssistantState.LISTENING
+    await asyncio.gather(slow_task2, return_exceptions=True)
+    fact_store.close()

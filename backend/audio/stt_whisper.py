@@ -148,6 +148,7 @@ class BilingualWhisperSTT:
             best_of=1,
             temperature=0.0,
             condition_on_previous_text=False,
+            without_timestamps=True,
             initial_prompt=BILINGUAL_INITIAL_PROMPT,
             vad_filter=False,
         )
@@ -167,6 +168,7 @@ class BilingualWhisperSTT:
                 best_of=1,
                 temperature=0.0,
                 condition_on_previous_text=False,
+                without_timestamps=True,
                 initial_prompt=BILINGUAL_INITIAL_PROMPT,
                 vad_filter=False,
             )

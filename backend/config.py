@@ -70,7 +70,7 @@ class Settings(BaseSettings):
     WAKE_WORD_MODEL: str = "hey_jarvis_v0.1"
     WAKE_WORD_THRESHOLD: float = Field(default=0.55, ge=0.0, le=1.0)
     VAD_SPEECH_THRESHOLD: float = Field(default=0.35, ge=0.0, le=1.0)
-    VAD_SILENCE_DURATION_MS: int = Field(default=400, ge=100, le=10000)
+    VAD_SILENCE_DURATION_MS: int = Field(default=250, ge=100, le=10000)
     MAX_UTTERANCE_SECONDS: int = Field(default=25, ge=2, le=120)
 
     # Faster-Whisper STT

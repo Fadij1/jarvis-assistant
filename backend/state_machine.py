@@ -68,6 +68,7 @@ VALID_TRANSITIONS: dict[AssistantState, frozenset[AssistantState]] = {
     AssistantState.LISTENING: frozenset({AssistantState.THINKING, AssistantState.IDLE}),
     AssistantState.THINKING: frozenset(
         {
+            AssistantState.LISTENING,
             AssistantState.EXECUTING_TOOL,
             AssistantState.PRE_EXECUTION_CONFIRM,
             AssistantState.SPEAKING,
@@ -83,6 +84,7 @@ VALID_TRANSITIONS: dict[AssistantState, frozenset[AssistantState]] = {
     ),
     AssistantState.EXECUTING_TOOL: frozenset(
         {
+            AssistantState.LISTENING,
             AssistantState.THINKING,
             AssistantState.PRE_EXECUTION_CONFIRM,
             AssistantState.SPEAKING,

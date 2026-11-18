@@ -184,29 +184,29 @@ Target Platform: **Windows 11** | **NVIDIA GeForce RTX 4060 Laptop GPU (8.0 GB V
 ## Phase 3 — Ultra-Futuristic 3D HUD & Visual Explanation Engine
 
 ### 3.1 Next.js 15 & Tailwind Setup (`hud-frontend/`)
-- [ ] Run `npm install` inside `hud-frontend/` and install `dompurify` + `@types/dompurify`
-- [ ] Add `postcss.config.mjs`, `src/app/globals.css`, and ESLint config (`eslint` / `eslint-config-next`)
-- [ ] Configure `next.config.mjs` (`output: "export"`, `images: { unoptimized: true }`) and `tailwind.config.ts`
-- [ ] Verify `npx tsc --noEmit` and `npm run build` emit clean static export in `hud-frontend/out/`
+- [x] Run `npm install` inside `hud-frontend/` and install `dompurify` + `@types/dompurify`
+- [x] Add `postcss.config.mjs`, `src/app/globals.css`, and ESLint config (`eslint` / `eslint-config-next`)
+- [x] Configure `next.config.mjs` (`output: "export"`, `images: { unoptimized: true }`) and `tailwind.config.ts`
+- [x] Verify `npx tsc --noEmit` and `npm run build` emit clean static export in `hud-frontend/out/`
 
 ### 3.2 WebSocket & Web Audio FFT Hooks (`hud-frontend/src/hooks/`)
-- [ ] Implement `useJarvisSocket.ts` (`ws://127.0.0.1:8765/ws/hud`, auto-reconnect, state for all envelopes including `ANTIGRAVITY_REPORT`, outbound action senders)
-- [ ] Implement `useAudioAnalyzer.ts` (`AudioContext`, `AnalyserNode` `fftSize=512`, `smoothingTimeConstant=0.82`, `subBassEnergy` bins `0..8`, `vocalMidEnergy` bins `9..64`, `highFreqEnergy` bins `65..128`, gapless MP3 queue, `stopAudio()`)
+- [x] Implement `useJarvisSocket.ts` (`ws://127.0.0.1:8765/ws/hud`, auto-reconnect, state for all envelopes including `ANTIGRAVITY_REPORT`, outbound action senders)
+- [x] Implement `useAudioAnalyzer.ts` (`AudioContext`, `AnalyserNode` `fftSize=512`, `smoothingTimeConstant=0.82`, `subBassEnergy` bins `0..8`, `vocalMidEnergy` bins `9..64`, `highFreqEnergy` bins `65..128`, gapless MP3 queue, `stopAudio()`)
 
 ### 3.3 3D Audio-Reactive Particle Core (`hud-frontend/src/components/ParticleCore3D.tsx`)
-- [ ] Implement 6,000-point Fibonacci sphere `BufferGeometry` + custom GLSL vertex (`uTime`, `uAudioBass`, `uAudioMid`, `uPrimaryColor`, `turbulence`, `gl_PointSize`) & glowing circular fragment shaders
-- [ ] Implement all 6 state palettes & secondary geometries (`IDLE` `#00f0ff`, `LISTENING` `#0077ff`, `THINKING` `#ffaa00`, `EXECUTING_TOOL` `#00ff88`, `PRE_EXECUTION_CONFIRM` `#ff3344`, `SPEAKING` `#00f0ff`→`#ffcc33`) + Bloom postprocessing targeting 60 FPS
+- [x] Implement 6,000-point Fibonacci sphere `BufferGeometry` + custom GLSL vertex (`uTime`, `uAudioBass`, `uAudioMid`, `uPrimaryColor`, `turbulence`, `gl_PointSize`) & glowing circular fragment shaders
+- [x] Implement all 6 state palettes & secondary geometries (`IDLE` `#00f0ff`, `LISTENING` `#0077ff`, `THINKING` `#ffaa00`, `EXECUTING_TOOL` `#00ff88`, `PRE_EXECUTION_CONFIRM` `#ff3344`, `SPEAKING` `#00f0ff`→`#ffcc33`) + Bloom postprocessing targeting 60 FPS
 
 ### 3.4 Live Captions, Visual Canvas, Safety Modal & HUD Page
-- [ ] Implement `LiveCaptions.tsx` (synchronized `TTS_WORD_BOUNDARY` timeline, glassmorphic lower-third bar, cyan active-word glow, RTL/LTR `dir="auto"` user transcript)
-- [ ] Implement `VisualCanvas.tsx` (`w-[540px] h-[720px]` drawer, cyberpunk `MERMAID`, `RECHARTS`, `DOMPurify`-sanitized `SVG_ANIMATION`, `CODE_DIFF`)
-- [ ] Implement `SafetyModal.tsx` (`CONFIRMATION_REQUIRED` card, JSON arguments, countdown timer, Approve/Reject buttons, auto-dismiss on Telegram resolution)
-- [ ] Implement `layout.tsx` & `page.tsx` (`bg-transparent`, telemetry status bar, quiet-mode text prompt drawer, Mic Mute / Interrupt `Esc` / Push-to-Talk / Toggle Canvas controls)
+- [x] Implement `LiveCaptions.tsx` (synchronized `TTS_WORD_BOUNDARY` timeline, glassmorphic lower-third bar, cyan active-word glow, RTL/LTR `dir="auto"` user transcript)
+- [x] Implement `VisualCanvas.tsx` (`w-[540px] h-[720px]` drawer, cyberpunk `MERMAID`, `RECHARTS`, `DOMPurify`-sanitized `SVG_ANIMATION`, `CODE_DIFF`)
+- [x] Implement `SafetyModal.tsx` (`CONFIRMATION_REQUIRED` card, JSON arguments, countdown timer, Approve/Reject buttons, auto-dismiss on Telegram resolution)
+- [x] Implement `layout.tsx` & `page.tsx` (`bg-transparent`, telemetry status bar, quiet-mode text prompt drawer, Mic Mute / Interrupt `Esc` / Push-to-Talk / Toggle Canvas controls)
 
 ### 3.5 Tauri v2 Desktop Overlay Host (`hud-frontend/src-tauri/`)
-- [ ] Add `build.rs`, `capabilities/default.json`, app icons, and Tauri v2 plugins (`tauri-plugin-global-shortcut`, tray icon) in `Cargo.toml`
-- [ ] Implement `src-tauri/src/main.rs` (`Alt+Space` global hotkey, `Ctrl+Shift+M` mute hotkey, `set_ignore_cursor_events` click-through toggle, Windows system tray menu)
-- [ ] **Phase 3 Verification:** `npm run tauri dev` → transparent overlay, 60 FPS particle reactivity, all 6 state transitions, and live Mermaid diagram + synchronized captions
+- [x] Add `build.rs`, `capabilities/default.json`, app icons, and Tauri v2 plugins (`tauri-plugin-global-shortcut`, tray icon) in `Cargo.toml`
+- [x] Implement `src-tauri/src/main.rs` (`Alt+Space` global hotkey, `Ctrl+Shift+M` mute hotkey, `set_ignore_cursor_events` click-through toggle, Windows system tray menu)
+- [ ] **Phase 3 Verification:** Launch HUD (`npm run dev` on `http://localhost:3000` or `npm run tauri dev`) → verify 60 FPS particle reactivity, all 6 state transitions, and live Mermaid diagram + synchronized captions
 
 ---
 

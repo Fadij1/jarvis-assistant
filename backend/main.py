@@ -138,6 +138,9 @@ class JarvisOrchestrator:
         self.ws_clients: set[WebSocket] = set()
         self._ws_lock = asyncio.Lock()
         self._turn_lock = asyncio.Lock()
+        self._stt_lock = asyncio.Lock()
+        self._turn_generation = 0
+        self._active_turn_task: asyncio.Task[Any] | None = None
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._mcp_ready = False
@@ -345,22 +348,46 @@ class JarvisOrchestrator:
         task.add_done_callback(self._background_tasks.discard)
         return task
 
+    async def interrupt_active_turn(self, reason: str = "interrupted") -> int:
+        """Cancel any in-flight thinking/tool/speaking turn immediately and advance generation."""
+        self._turn_generation += 1
+        new_gen = self._turn_generation
+        self.tts.cancel()
+        if self.wake_engine is not None:
+            self.wake_engine.set_speaking(False)
+
+        active = self._active_turn_task
+        current = asyncio.current_task()
+        if active is not None and active is not current and not active.done():
+            logger.info("Interrupting active turn (%s, generation=%d)", reason, new_gen)
+            active.cancel()
+            with contextlib.suppress(BaseException):
+                await asyncio.wait_for(asyncio.gather(active, return_exceptions=True), timeout=0.6)
+        self._active_turn_task = None
+        return new_gen
+
     async def handle_wake_detected(self, score: float) -> None:
-        """React to wake-word trigger (transition IDLE/SPEAKING -> LISTENING)."""
-        logger.info("Wake word detected (score=%.3f, current_state=%s)", score, self.state_machine.state.value)
-        if self.state_machine.state == AssistantState.SPEAKING:
-            self.tts.cancel()
-            if self.wake_engine is not None:
-                self.wake_engine.set_speaking(False)
+        """React to wake-word trigger (transition IDLE/SPEAKING/THINKING/EXECUTING_TOOL -> LISTENING)."""
+        current_state = self.state_machine.state
+        logger.info("Wake word detected (score=%.3f, current_state=%s)", score, current_state.value)
+        if current_state in (
+            AssistantState.SPEAKING,
+            AssistantState.THINKING,
+            AssistantState.EXECUTING_TOOL,
+        ):
+            await self.interrupt_active_turn("wake_barge_in")
             await self.state_machine.transition_to(
                 AssistantState.LISTENING,
                 {"wake_score": round(score, 3), "barge_in": True},
+                force=self.state_machine.state not in (AssistantState.IDLE, AssistantState.SPEAKING, AssistantState.THINKING, AssistantState.EXECUTING_TOOL),
             )
-        elif self.state_machine.state == AssistantState.IDLE:
+        elif current_state == AssistantState.IDLE:
             await self.state_machine.transition_to(
                 AssistantState.LISTENING,
                 {"wake_score": round(score, 3)},
             )
+        elif current_state == AssistantState.LISTENING and self._turn_lock.locked():
+            await self.interrupt_active_turn("wake_barge_in")
 
         if not self.ws_clients:
             self._spawn_task(self._play_wake_chime())
@@ -373,13 +400,39 @@ class JarvisOrchestrator:
             pass
 
     async def handle_utterance_ready(self, pcm_int16: np.ndarray) -> None:
-        """Transcribe completed speech utterance, verify wake keyword if needed, and speak reply."""
-        explicit_wake = getattr(self.wake_engine, "last_utterance_had_explicit_wake", True)
-        async with self._turn_lock:
-            try:
-                if self.stt is None:
-                    raise RuntimeError("BilingualWhisperSTT is not initialized.")
+        """Transcribe completed speech utterance, support keyword barge-in during THINKING/SPEAKING, and speak reply."""
+        if self.stt is None:
+            raise RuntimeError("BilingualWhisperSTT is not initialized.")
 
+        explicit_wake = getattr(self.wake_engine, "last_utterance_had_explicit_wake", True)
+        precomputed_stt: dict[str, Any] | None = None
+
+        # Check whether this utterance interrupts an in-flight THINKING/EXECUTING/SPEAKING turn.
+        if self._turn_lock.locked() or self.state_machine.state in (
+            AssistantState.THINKING,
+            AssistantState.EXECUTING_TOOL,
+            AssistantState.SPEAKING,
+        ):
+            if explicit_wake:
+                await self.interrupt_active_turn("explicit_wake_barge_in")
+            else:
+                async with self._stt_lock:
+                    stt_check: dict[str, Any] = await self.stt.transcribe_pcm16_async(pcm_int16)
+                precomputed_stt = stt_check
+                candidate_text = (stt_check.get("text") or "").strip()
+                has_wake, _remainder = extract_command_after_wake(candidate_text)
+                if not has_wake:
+                    logger.debug("Ignored non-Jarvis speech while busy: %r", candidate_text)
+                    return
+                logger.info("Keyword barge-in detected ('Jarvis') during %s: %r", self.state_machine.state.value, candidate_text)
+                await self.interrupt_active_turn("keyword_barge_in")
+
+        my_gen = self._turn_generation
+        async with self._turn_lock:
+            if my_gen != self._turn_generation:
+                return
+            self._active_turn_task = asyncio.current_task()
+            try:
                 if explicit_wake:
                     if self.state_machine.state == AssistantState.LISTENING:
                         await self.state_machine.transition_to(AssistantState.THINKING, {"source": "voice"})
@@ -388,8 +441,15 @@ class JarvisOrchestrator:
                             AssistantState.THINKING, {"source": "voice"}, force=True
                         )
 
-                stt_meta = await self.stt.transcribe_pcm16_async(pcm_int16)
+                if precomputed_stt is not None:
+                    stt_meta = precomputed_stt
+                else:
+                    async with self._stt_lock:
+                        stt_meta = await self.stt.transcribe_pcm16_async(pcm_int16)
                 logger.info("STT transcript (explicit_wake=%s): %s", explicit_wake, stt_meta)
+
+                if my_gen != self._turn_generation:
+                    return
 
                 user_text = (stt_meta.get("text") or "").strip()
                 if not user_text:
@@ -406,9 +466,14 @@ class JarvisOrchestrator:
                         return
                     logger.info("Keyword wake detected ('Jarvis'): %r", user_text)
                     if not remainder:
-                        await self.state_machine.transition_to(
-                            AssistantState.LISTENING, {"wake_keyword": "jarvis"}
-                        )
+                        if self.state_machine.state == AssistantState.IDLE:
+                            await self.state_machine.transition_to(
+                                AssistantState.LISTENING, {"wake_keyword": "jarvis"}
+                            )
+                        else:
+                            await self.state_machine.transition_to(
+                                AssistantState.LISTENING, {"wake_keyword": "jarvis", "barge_in": True}, force=True
+                            )
                         if not self.ws_clients:
                             self._spawn_task(self._play_wake_chime())
                         if self.wake_engine is not None:
@@ -416,7 +481,12 @@ class JarvisOrchestrator:
                         return
                     user_text = remainder
                     stt_meta = {**stt_meta, "text": user_text}
-                    await self.state_machine.transition_to(AssistantState.THINKING, {"source": "voice"})
+                    if self.state_machine.state in (AssistantState.IDLE, AssistantState.LISTENING):
+                        await self.state_machine.transition_to(AssistantState.THINKING, {"source": "voice"})
+                    else:
+                        await self.state_machine.transition_to(
+                            AssistantState.THINKING, {"source": "voice"}, force=True
+                        )
 
                 await self.state_machine.emit_event(EventType.TRANSCRIPT_FINAL, stt_meta)
 
@@ -430,10 +500,19 @@ class JarvisOrchestrator:
                     ws_broadcast_fn=self.emit_ws_event,
                     telegram_notify_fn=self._notify_telegram_confirm,
                 )
+                if my_gen != self._turn_generation:
+                    return
                 await self._speak_response(turn_res["spoken_response"])
+            except asyncio.CancelledError:
+                logger.info("Active voice turn cancelled due to interruption.")
+                raise
             except Exception as exc:  # noqa: BLE001
                 logger.exception("Voice turn failed: %s", exc)
-                await self.state_machine.reset_to_idle(f"voice_error: {exc}")
+                if my_gen == self._turn_generation:
+                    await self.state_machine.reset_to_idle(f"voice_error: {exc}")
+            finally:
+                if self._active_turn_task is asyncio.current_task():
+                    self._active_turn_task = None
 
     async def handle_user_text(self, text: str, *, source: str = "hud_text") -> dict[str, Any]:
         """Process a direct text prompt (from HUD or API) and speak/stream the response."""
@@ -441,7 +520,14 @@ class JarvisOrchestrator:
         if not clean:
             return {"spoken_response": "", "hud_canvas": {"mode": "NONE"}}
 
+        if self._turn_lock.locked():
+            await self.interrupt_active_turn("text_override")
+
+        my_gen = self._turn_generation
         async with self._turn_lock:
+            if my_gen != self._turn_generation:
+                return {"spoken_response": "", "hud_canvas": {"mode": "NONE"}}
+            self._active_turn_task = asyncio.current_task()
             try:
                 if self.state_machine.state == AssistantState.SPEAKING:
                     self.tts.cancel()
@@ -469,12 +555,21 @@ class JarvisOrchestrator:
                     ws_broadcast_fn=self.emit_ws_event,
                     telegram_notify_fn=self._notify_telegram_confirm,
                 )
+                if my_gen != self._turn_generation:
+                    return turn_res
                 await self._speak_response(turn_res["spoken_response"])
                 return turn_res
+            except asyncio.CancelledError:
+                logger.info("Active text turn cancelled due to interruption.")
+                return {"spoken_response": "", "hud_canvas": {"mode": "NONE"}}
             except Exception as exc:  # noqa: BLE001
                 logger.exception("Text turn failed: %s", exc)
-                await self.state_machine.reset_to_idle(f"text_error: {exc}")
+                if my_gen == self._turn_generation:
+                    await self.state_machine.reset_to_idle(f"text_error: {exc}")
                 raise
+            finally:
+                if self._active_turn_task is asyncio.current_task():
+                    self._active_turn_task = None
 
     async def _speak_response(self, spoken_text: str) -> None:
         if not spoken_text.strip():
@@ -484,7 +579,7 @@ class JarvisOrchestrator:
         if self.state_machine.state != AssistantState.SPEAKING:
             await self.state_machine.transition_to(
                 AssistantState.SPEAKING,
-                {"text": spoken_text},
+                {"text": spoken_text, "spoken_response": spoken_text},
                 force=self.state_machine.state not in (AssistantState.THINKING, AssistantState.EXECUTING_TOOL),
             )
 
@@ -520,11 +615,17 @@ class JarvisOrchestrator:
         payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else msg
 
         if action == "TRIGGER_LISTEN":
-            if self.state_machine.state == AssistantState.SPEAKING:
-                self.tts.cancel()
-                if self.wake_engine is not None:
-                    self.wake_engine.set_speaking(False)
-                await self.state_machine.transition_to(AssistantState.LISTENING, {"source": "hud_hotkey"})
+            if self.state_machine.state in (
+                AssistantState.SPEAKING,
+                AssistantState.THINKING,
+                AssistantState.EXECUTING_TOOL,
+            ):
+                await self.interrupt_active_turn("hud_hotkey_barge_in")
+                await self.state_machine.transition_to(
+                    AssistantState.LISTENING,
+                    {"source": "hud_hotkey", "barge_in": True},
+                    force=self.state_machine.state not in (AssistantState.IDLE, AssistantState.SPEAKING, AssistantState.THINKING, AssistantState.EXECUTING_TOOL),
+                )
             elif self.state_machine.state == AssistantState.IDLE:
                 await self.state_machine.transition_to(AssistantState.LISTENING, {"source": "hud_hotkey"})
             if self.wake_engine is not None:

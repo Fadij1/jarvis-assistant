@@ -45,12 +45,31 @@ class _ServerHandle:
 
 
 def _normalize_parameters_schema(raw_schema: Any) -> dict[str, Any]:
-    """Ensure tool inputSchema is a valid JSON Schema object for OpenAI/Groq/OpenRouter."""
+    """Ensure tool inputSchema is a compact, valid JSON Schema object for OpenAI/Groq/OpenRouter."""
     if not isinstance(raw_schema, dict):
         return {"type": "object", "properties": {}}
-    schema = dict(raw_schema)
-    schema.setdefault("type", "object")
-    schema.setdefault("properties", {})
+    schema: dict[str, Any] = {
+        "type": raw_schema.get("type", "object"),
+        "properties": {},
+    }
+    raw_props = raw_schema.get("properties")
+    if isinstance(raw_props, dict):
+        compact_props: dict[str, Any] = {}
+        for prop_name, prop_def in raw_props.items():
+            if isinstance(prop_def, dict):
+                entry: dict[str, Any] = {"type": prop_def.get("type", "string")}
+                desc = prop_def.get("description")
+                if isinstance(desc, str) and desc.strip():
+                    entry["description"] = desc.strip()[:90]
+                if "enum" in prop_def:
+                    entry["enum"] = prop_def["enum"]
+                if "items" in prop_def:
+                    entry["items"] = prop_def["items"]
+                compact_props[str(prop_name)] = entry
+        schema["properties"] = compact_props
+    required = raw_schema.get("required")
+    if isinstance(required, list) and required:
+        schema["required"] = list(required)
     return schema
 
 
@@ -185,6 +204,7 @@ class MCPClientPool:
             if not t_name:
                 continue
             t_desc = str(getattr(tool, "description", "") or f"MCP tool {t_name} ({server_name})")
+            t_desc = t_desc.strip().splitlines()[0][:140]
             t_params = _normalize_parameters_schema(getattr(tool, "inputSchema", None))
             discovered_names.append(t_name)
             server_schemas.append(

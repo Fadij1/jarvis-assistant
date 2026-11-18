@@ -33,6 +33,7 @@ class VRAMGuard:
         free_mb = 0
         gpu_util = 0
         gpu_temp = 0
+        gpu_name = "NVIDIA GPU"
 
         try:
             import pynvml
@@ -40,6 +41,8 @@ class VRAMGuard:
             pynvml.nvmlInit()
             try:
                 handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+                raw_name = pynvml.nvmlDeviceGetName(handle)
+                gpu_name = raw_name.decode("utf-8", errors="ignore") if isinstance(raw_name, bytes) else str(raw_name)
                 mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
                 total_mb = int(mem.total) // (1024 * 1024)
                 used_mb = int(mem.used) // (1024 * 1024)
@@ -59,6 +62,7 @@ class VRAMGuard:
         vm = psutil.virtual_memory()
         low_vram = free_mb > 0 and free_mb < self.settings.VRAM_MIN_FREE_MB
         return {
+            "gpu_name": gpu_name,
             "total_mb": total_mb,
             "used_mb": used_mb,
             "free_mb": free_mb,

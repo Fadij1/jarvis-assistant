@@ -86,6 +86,8 @@ class HybridBrainRouter:
                 AsyncOpenAI(
                     api_key=settings.GROQ_API_KEY,
                     base_url=settings.GROQ_BASE_URL,
+                    max_retries=0,
+                    timeout=10.0,
                 )
                 if is_secret_configured(settings.GROQ_API_KEY)
                 else None
@@ -98,6 +100,8 @@ class HybridBrainRouter:
                 AsyncOpenAI(
                     api_key=settings.OPENROUTER_API_KEY,
                     base_url=settings.OPENROUTER_BASE_URL,
+                    max_retries=0,
+                    timeout=12.0,
                 )
                 if is_secret_configured(settings.OPENROUTER_API_KEY)
                 else None
@@ -353,7 +357,7 @@ class HybridBrainRouter:
                 "model": model_id,
                 "messages": messages,
                 "temperature": 0.2,
-                "max_tokens": 1024,
+                "max_tokens": 512,
             }
             if tools:
                 kwargs["tools"] = tools
