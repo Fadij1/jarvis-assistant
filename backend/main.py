@@ -9,12 +9,16 @@ import logging
 import queue
 import re
 import threading
+import time
+import webbrowser
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 import numpy as np
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from backend.audio.mic_stream import MicStream
@@ -26,7 +30,7 @@ from backend.brain.router import HybridBrainRouter
 from backend.brain.safety_gate import PreExecutionSafetyGate
 from backend.brain.vram_guard import VRAMGuard
 from backend.bridges.telegram_bot import TelegramBridge
-from backend.config import Settings, get_settings
+from backend.config import REPO_ROOT, Settings, get_settings
 from backend.mcp_client.manager import MCPClientPool
 from backend.state_machine import AssistantState, EventType, JarvisStateMachine, StateEventEnvelope
 
@@ -61,10 +65,16 @@ class AntigravityReportRequest(BaseModel):
     """Completion report sent by Google Antigravity IDE upon finishing a delegated task."""
 
     task_id: str | None = None
+    task_title: str | None = None
     workspace: str = ""
     status: str = "COMPLETED"
     summary: str
     changed_files: list[str] = Field(default_factory=list)
+    steps_completed: list[str] = Field(default_factory=list)
+    model_used: str | None = None
+    run_command: str | None = None
+    result_url: str | None = None
+    output_preview: str | None = None
     next_steps: str | None = None
 
 
@@ -205,7 +215,13 @@ class JarvisOrchestrator:
                 self._telegram_ready = True
             else:
                 try:
-                    tg = TelegramBridge()
+                    tg = TelegramBridge(
+                        settings=self.settings,
+                        router=self.router,
+                        stt=self.stt,
+                        safety_gate=self.safety_gate,
+                        ws_broadcast_fn=self.emit_ws_event,
+                    )
                     await tg.start()
                     self.telegram_bridge = tg
                     self._telegram_ready = True
@@ -222,6 +238,12 @@ class JarvisOrchestrator:
 
         if self.settings.TTS_PRIMARY_PROVIDER == "kokoro" or self.settings.TTS_FALLBACK_PROVIDER == "kokoro":
             self._spawn_task(self._prewarm_kokoro())
+
+        if self._mcp_ready:
+            self._spawn_task(self._watch_antigravity_tasks())
+            self._spawn_task(self._watch_reminders())
+            self._spawn_task(self._watch_web_monitors())
+            self._spawn_task(self._watch_proactive_assistant())
 
     async def _prewarm_kokoro(self) -> None:
         try:
@@ -278,6 +300,7 @@ class JarvisOrchestrator:
                 self.handle_utterance_ready,
                 self._loop,
                 wake_on_vad=True,
+                on_listen_timeout=self._handle_listen_timeout,
             )
 
         self._stop_audio_worker.clear()
@@ -393,6 +416,11 @@ class JarvisOrchestrator:
 
         if not self.ws_clients:
             self._spawn_task(self._play_wake_chime())
+
+    async def _handle_listen_timeout(self) -> None:
+        """Reset HUD state cleanly from LISTENING back to IDLE when manual listen hears silence."""
+        if self.state_machine.state == AssistantState.LISTENING and not self._turn_lock.locked():
+            await self.state_machine.transition_to(AssistantState.IDLE, {"reason": "listen_timeout"})
 
     async def _play_wake_chime(self) -> None:
         try:
@@ -633,6 +661,31 @@ class JarvisOrchestrator:
             if self.wake_engine is not None:
                 self.wake_engine.trigger_manual_listen()
 
+        elif action == "CANCEL_LISTEN":
+            if self.wake_engine is not None:
+                self.wake_engine.cancel_utterance()
+            if self.state_machine.state == AssistantState.LISTENING:
+                await self.state_machine.transition_to(AssistantState.IDLE, {"reason": "listen_cancelled"})
+
+        elif action == "AUDIO_COMMAND":
+            b64_pcm = str(payload.get("pcm16_b64") or "").strip()
+            if b64_pcm and self.stt is not None:
+                import base64
+
+                try:
+                    raw_bytes = base64.b64decode(b64_pcm)
+                    pcm = np.frombuffer(raw_bytes, dtype=np.int16).copy()
+                    if self.wake_engine is not None:
+                        self.wake_engine.cancel_utterance()
+                        self.wake_engine.last_utterance_had_explicit_wake = True
+                    if pcm.size >= 1600:
+                        self._spawn_task(self.handle_utterance_ready(pcm))
+                    elif self.state_machine.state == AssistantState.LISTENING:
+                        await self.state_machine.transition_to(AssistantState.IDLE, {"reason": "short_audio"})
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("AUDIO_COMMAND decode failed: %s", exc)
+                    await self.state_machine.reset_to_idle("audio_decode_error")
+
         elif action == "TEXT_PROMPT":
             text = str(payload.get("text", "")).strip()
             if text:
@@ -668,9 +721,19 @@ class JarvisOrchestrator:
         return self.mic_stream.set_muted(bool(muted))
 
     async def handle_antigravity_report(self, report: AntigravityReportRequest) -> dict[str, Any]:
-        """Broadcast an Antigravity task report, record it to memory, and speak it if idle."""
+        """Broadcast an Antigravity task report, record it to memory, open result URL if present, and speak it if idle."""
         payload = report.model_dump(mode="json")
+        saved_session: dict[str, Any] | None = None
+        if report.workspace:
+            saved_session = self._mark_workspace_reported(report.workspace)
         await self.emit_ws_event(EventType.ANTIGRAVITY_REPORT.value, payload)
+        await self._emit_antigravity_session_completion(report, saved_session)
+
+        if report.result_url and self.enable_audio:
+            clean_url = report.result_url.strip()
+            if clean_url.startswith(("http://", "https://", "file://")):
+                with contextlib.suppress(Exception):
+                    webbrowser.open(clean_url, new=2)
 
         workspace_label = report.workspace or "the project"
         self.memory.add_exchange(
@@ -686,6 +749,212 @@ class JarvisOrchestrator:
 
         return {"status": "RECEIVED", "spoken": spoken_now, "ws_clients": len(self.ws_clients)}
 
+    async def _emit_antigravity_session_completion(
+        self,
+        report: AntigravityReportRequest,
+        saved_session: dict[str, Any] | None,
+    ) -> None:
+        """Emit a final SESSION_UPDATE completing pending Antigravity build/run/brief steps."""
+        session = dict(saved_session) if isinstance(saved_session, dict) else {
+            "session_id": report.task_id or "antigravity",
+            "app_target": "Antigravity IDE",
+            "prompt": report.task_title or "Antigravity IDE build task",
+            "workspace": report.workspace or None,
+            "backend_used": "ANTIGRAVITY",
+            "model_used": report.model_used or "Antigravity IDE Agent",
+            "started_at": time.time(),
+            "steps": [],
+            "show_popup": True,
+        }
+        steps: list[dict[str, Any]] = [
+            s for s in (session.get("steps") or [])
+            if isinstance(s, dict) and s.get("id") not in ("ag_build", "ag_run", "ag_brief")
+        ]
+        now_ts = time.time()
+        ag_model = report.model_used or "Antigravity IDE Agent"
+        if report.steps_completed:
+            for item_text in report.steps_completed[:8]:
+                steps.append(
+                    {
+                        "id": f"ag_sub_{len(steps) + 1}",
+                        "index": len(steps) + 1,
+                        "title": str(item_text)[:70],
+                        "detail": str(item_text),
+                        "status": "completed",
+                        "model": ag_model,
+                        "tool": "antigravity_agent",
+                        "timestamp": now_ts,
+                    }
+                )
+        else:
+            steps.append(
+                {
+                    "id": "ag_build",
+                    "index": len(steps) + 1,
+                    "title": "Antigravity Agent builds & verifies project",
+                    "detail": f"Built {len(report.changed_files)} file(s)" if report.changed_files else "Completed build",
+                    "status": "completed",
+                    "model": ag_model,
+                    "tool": "antigravity_agent",
+                    "timestamp": now_ts,
+                }
+            )
+        steps.append(
+            {
+                "id": "ag_run",
+                "index": len(steps) + 1,
+                "title": "Run project & capture result",
+                "detail": (
+                    f"Running via {report.run_command} ({report.result_url})"
+                    if report.result_url
+                    else (report.output_preview or report.run_command or "Executed project cleanly")
+                ),
+                "status": "completed",
+                "model": ag_model,
+                "tool": "antigravity_run_project",
+                "timestamp": now_ts,
+            }
+        )
+        steps.append(
+            {
+                "id": "ag_brief",
+                "index": len(steps) + 1,
+                "title": "Deliver final brief & summary",
+                "detail": report.summary,
+                "status": "completed",
+                "model": session.get("model_used") or ag_model,
+                "tool": None,
+                "timestamp": now_ts,
+            }
+        )
+        session.update(
+            {
+                "status": "COMPLETED" if str(report.status).upper() != "ERROR" else "ERROR",
+                "what_happened": report.summary,
+                "what_is_next": report.next_steps or "Complete — Project built, executed & briefed",
+                "steps": steps,
+                "changed_files": list(report.changed_files or session.get("changed_files") or []),
+                "result_url": report.result_url or session.get("result_url"),
+                "output_preview": report.output_preview or session.get("output_preview"),
+                "show_popup": True,
+            }
+        )
+        await self.emit_ws_event(EventType.SESSION_UPDATE.value, session)
+
+    def _mark_workspace_reported(self, workspace_path: str) -> dict[str, Any] | None:
+        watched_file = REPO_ROOT / "backend" / "data" / "watched_tasks.json"
+        if not watched_file.is_file():
+            return None
+        try:
+            target_norm = str(Path(workspace_path).expanduser().resolve())
+            entries = json.loads(watched_file.read_text(encoding="utf-8"))
+            if not isinstance(entries, list):
+                return None
+            matched_session: dict[str, Any] | None = None
+            changed = False
+            for item in entries:
+                if isinstance(item, dict) and item.get("workspace") == target_norm:
+                    if isinstance(item.get("session_payload"), dict):
+                        matched_session = item["session_payload"]
+                    if not item.get("reported"):
+                        item["reported"] = True
+                        changed = True
+            if changed:
+                watched_file.write_text(json.dumps(entries, indent=2), encoding="utf-8")
+            return matched_session
+        except Exception:  # noqa: BLE001
+            return None
+
+    async def _watch_antigravity_tasks(self) -> None:
+        """Poll dispatched Antigravity workspaces for live file changes and `.jarvis_summary.json`."""
+        watched_file = REPO_ROOT / "backend" / "data" / "watched_tasks.json"
+        last_seen_files: dict[str, list[str]] = {}
+        while True:
+            await asyncio.sleep(2.5)
+            if not watched_file.is_file():
+                continue
+            try:
+                entries = json.loads(watched_file.read_text(encoding="utf-8"))
+                if not isinstance(entries, list):
+                    continue
+                for item in entries:
+                    if not isinstance(item, dict) or item.get("reported"):
+                        continue
+                    ws_raw = str(item.get("workspace") or "").strip()
+                    if not ws_raw:
+                        continue
+                    ws_dir = Path(ws_raw)
+                    summary_file = ws_dir / ".jarvis_summary.json"
+                    dispatched_at = float(item.get("dispatched_at") or 0.0)
+                    if summary_file.is_file() and summary_file.stat().st_mtime >= dispatched_at:
+                        raw_summary = json.loads(summary_file.read_text(encoding="utf-8", errors="replace"))
+                        if isinstance(raw_summary, dict) and raw_summary.get("summary"):
+                            raw_summary.setdefault("workspace", str(ws_dir))
+                            raw_summary.setdefault("task_title", item.get("task_title") or ws_dir.name)
+                            report = AntigravityReportRequest.model_validate(raw_summary)
+                            await self.handle_antigravity_report(report)
+                            continue
+
+                    # Live file-creation progress updates while Antigravity builds
+                    if ws_dir.is_dir() and isinstance(item.get("session_payload"), dict):
+                        cur_files = sorted(
+                            p.relative_to(ws_dir).as_posix()
+                            for p in ws_dir.rglob("*")
+                            if p.is_file()
+                            and not any(part.startswith(".") or part in ("node_modules", "__pycache__") for part in p.relative_to(ws_dir).parts)
+                        )[:15]
+                        if cur_files and cur_files != last_seen_files.get(ws_raw):
+                            last_seen_files[ws_raw] = cur_files
+                            sess = dict(item["session_payload"])
+                            sess["changed_files"] = cur_files
+                            sess["what_happened"] = f"Antigravity created/updated {len(cur_files)} file(s): {', '.join(cur_files[:4])}"
+                            for step in sess.get("steps") or []:
+                                if isinstance(step, dict) and step.get("id") == "ag_build":
+                                    step["detail"] = sess["what_happened"]
+                            await self.emit_ws_event(EventType.SESSION_UPDATE.value, sess)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Antigravity task watcher iteration warning: %s", exc)
+
+    async def _watch_reminders(self) -> None:
+        """Poll backend/data/reminders.json and announce due reminders via HUD and TTS."""
+        reminders_file = REPO_ROOT / "backend" / "data" / "reminders.json"
+        while True:
+            await asyncio.sleep(3.0)
+            if not reminders_file.is_file():
+                continue
+            try:
+                items = json.loads(reminders_file.read_text(encoding="utf-8"))
+                if not isinstance(items, list):
+                    continue
+                now_ts = time.time()
+                due_messages: list[str] = []
+                changed = False
+                for item in items:
+                    if not isinstance(item, dict) or item.get("triggered"):
+                        continue
+                    due_at = float(item.get("due_at") or 0.0)
+                    msg = str(item.get("message") or "").strip()
+                    if due_at > 0 and now_ts >= due_at and msg:
+                        item["triggered"] = True
+                        changed = True
+                        due_messages.append(msg)
+                if changed:
+                    reminders_file.write_text(json.dumps(items, indent=2), encoding="utf-8")
+                for msg in due_messages:
+                    spoken = f"Sir, reminder: {msg}."
+                    await self.emit_ws_event(
+                        EventType.TOOL_STATUS.value,
+                        {"tool": "reminder", "status": "TRIGGERED", "message": msg},
+                    )
+                    if self.state_machine.state == AssistantState.IDLE and not self._turn_lock.locked():
+                        self._spawn_task(self._speak_antigravity_summary(spoken))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Reminder watcher warning: %s", exc)
+
     async def _speak_antigravity_summary(self, summary: str) -> None:
         async with self._turn_lock:
             try:
@@ -693,6 +962,99 @@ class JarvisOrchestrator:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Failed speaking Antigravity summary: %s", exc)
                 await self.state_machine.reset_to_idle("antigravity_speech_error")
+
+    async def _watch_web_monitors(self) -> None:
+        """Periodically check monitored websites & competitors for updates."""
+        from backend.brain.research_engine import WebMonitorStore
+
+        while True:
+            try:
+                await asyncio.sleep(60.0)
+                store = WebMonitorStore()
+                try:
+                    results = await store.check_due_monitors()
+                finally:
+                    store.close()
+                for item in results:
+                    if isinstance(item, dict) and item.get("changed"):
+                        await self.emit_ws_event(
+                            EventType.TOOL_STATUS.value,
+                            {
+                                "tool": "web_monitor",
+                                "status": "CHANGED",
+                                "name": item.get("name"),
+                                "url": item.get("url"),
+                                "diff_summary": item.get("diff_summary"),
+                            },
+                        )
+                        if self.telegram_bridge is not None and getattr(self.telegram_bridge, "_app", None) is not None and self.settings.TELEGRAM_ALLOWED_CHAT_ID:
+                            try:
+                                await self.telegram_bridge._app.bot.send_message(
+                                    chat_id=self.settings.TELEGRAM_ALLOWED_CHAT_ID,
+                                    text=f"Monitor Alert ({item.get('name')}):\n{item.get('diff_summary')}\n{item.get('url')}",
+                                )
+                            except Exception:  # noqa: BLE001
+                                pass
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Web monitor watcher warning: %s", exc)
+
+    async def _watch_proactive_assistant(self) -> None:
+        """Proactively follow up on overdue tasks/deadlines, execute auto-approved routines, and prepare briefings."""
+        import datetime as dt
+        from backend.brain.planner_engine import ProactivePlannerStore
+
+        last_digest_slot = ""
+        while True:
+            try:
+                await asyncio.sleep(60.0)
+                now_dt = dt.datetime.now()
+                today_iso = now_dt.date().isoformat()
+                hhmm = now_dt.strftime("%H:%M")
+
+                store = ProactivePlannerStore()
+                try:
+                    # 1. Run previously auto-approved routines when their trigger_time arrives
+                    for rtn in store.list_routines():
+                        if rtn["auto_approved"] and rtn["last_run_date"] != today_iso and rtn["trigger_time"] == hhmm:
+                            store.mark_routine_ran(rtn["id"], today_iso)
+                            ntf = store.push_notification(
+                                f"Approved Routine: {rtn['name']}",
+                                f"Executing approved steps: {', '.join(rtn['steps'][:4])}",
+                                category="routine",
+                            )
+                            await self.emit_ws_event("NOTIFICATION", {**ntf, "unread_count": store.unread_notifications_count()})
+                            if self.router is not None and not self._turn_lock.locked():
+                                self._spawn_task(self.handle_user_text(f"Execute approved routine '{rtn['name']}': " + "; ".join(rtn["steps"]), source="routine"))
+
+                    # 2. Prepare proactive morning (08:00) & evening (20:00) overdue/deadline checks once per slot
+                    slot_key = f"{today_iso}_{'am' if now_dt.hour == 8 else ('pm' if now_dt.hour == 20 else '')}"
+                    if now_dt.hour in (8, 20) and last_digest_slot != slot_key:
+                        last_digest_slot = slot_key
+                        overdue = [
+                            t for t in store.list_tasks(status_filter="pending")
+                            if t.get("due_date") and t["due_date"] < today_iso
+                        ]
+                        conflicts = store.detect_conflicts(today_iso)
+                        if overdue or conflicts:
+                            msg_parts = []
+                            if overdue:
+                                msg_parts.append(f"{len(overdue)} unfinished overdue task(s)")
+                            if conflicts:
+                                msg_parts.append(f"{len(conflicts)} calendar conflict(s) today")
+                            ntf = store.push_notification(
+                                "Proactive Schedule Check",
+                                f"Detected {', '.join(msg_parts)}. Open PLANNER or ask JARVIS to reschedule.",
+                                category="deadline",
+                            )
+                            await self.emit_ws_event("NOTIFICATION", {**ntf, "unread_count": store.unread_notifications_count()})
+                finally:
+                    store.close()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Proactive watcher warning: %s", exc)
 
 
 def create_app(orchestrator: JarvisOrchestrator | None = None) -> FastAPI:
@@ -711,6 +1073,18 @@ def create_app(orchestrator: JarvisOrchestrator | None = None) -> FastAPI:
         title="J.A.R.V.I.S. Orchestrator",
         version="1.0.0",
         lifespan=lifespan,
+    )
+    fastapi_app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://localhost:3001",
+            "tauri://localhost",
+        ],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
     )
     fastapi_app.state.orchestrator = orch
 
@@ -746,6 +1120,248 @@ def create_app(orchestrator: JarvisOrchestrator | None = None) -> FastAPI:
     @fastapi_app.post("/api/antigravity/report")
     async def api_antigravity_report(report: AntigravityReportRequest) -> dict[str, Any]:
         return await orch.handle_antigravity_report(report)
+
+    @fastapi_app.get("/api/memory")
+    async def api_get_memory(project: str | None = None) -> dict[str, Any]:
+        return {
+            "facts": orch.fact_store.get_all_facts(project=project),
+            "projects": orch.fact_store.get_projects(),
+            "today_summary": orch.fact_store.get_daily_summary(),
+            "daily_summaries": orch.fact_store.list_daily_summaries(limit=7),
+            "total_turns": orch.fact_store.total_turns_count(),
+        }
+
+    @fastapi_app.post("/api/memory/facts")
+    async def api_upsert_fact(body: dict[str, Any]) -> dict[str, Any]:
+        ok = orch.fact_store.upsert_fact(
+            key=str(body.get("key") or ""),
+            value=str(body.get("value") or ""),
+            category=str(body.get("category") or "general"),
+            project=str(body.get("project") or "global"),
+            compute_embedding=True,
+        )
+        return {"status": "ok" if ok else "error"}
+
+    @fastapi_app.delete("/api/memory/facts/{fact_key}")
+    async def api_delete_fact(fact_key: str) -> dict[str, Any]:
+        deleted = orch.fact_store.delete_fact(fact_key)
+        return {"status": "ok" if deleted else "not_found", "deleted": deleted}
+
+    @fastapi_app.get("/api/memory/search")
+    async def api_search_memory(q: str = "", project: str | None = None) -> dict[str, Any]:
+        return orch.fact_store.semantic_search(q, project=project, include_conversations=True, limit=10)
+
+    @fastapi_app.post("/api/memory/daily-summary")
+    async def api_daily_summary(body: dict[str, Any] | None = None) -> dict[str, Any]:
+        date_str = str((body or {}).get("date") or "").strip() or None
+        return orch.fact_store.generate_daily_summary(date_str=date_str, force_refresh=True)
+
+    @fastapi_app.get("/api/agents")
+    async def api_agents_overview() -> dict[str, Any]:
+        from backend.brain.agents import AgentOrchestratorStore
+        from backend.brain.research_engine import WebMonitorStore
+
+        ag_store = AgentOrchestratorStore()
+        mon_store = WebMonitorStore()
+        try:
+            return {
+                "agents": [
+                    {"name": a["name"], "role": a["role"], "builtin": a["builtin"], "tools": a["tools"]}
+                    for a in ag_store.list_agents()
+                ],
+                "tasks": ag_store.list_tasks(limit=25),
+                "messages": ag_store.list_messages(limit=30),
+                "monitors": mon_store.list_monitors(),
+                "monitor_events": mon_store.recent_events(15),
+            }
+        finally:
+            ag_store.close()
+            mon_store.close()
+
+    @fastapi_app.post("/api/agents/custom")
+    async def api_create_custom_agent(body: dict[str, Any]) -> dict[str, Any]:
+        from backend.brain.agents import AgentOrchestratorStore
+
+        ag_store = AgentOrchestratorStore()
+        try:
+            return ag_store.create_custom_agent(
+                name=str(body.get("name") or ""),
+                role=str(body.get("role") or ""),
+                system_prompt=str(body.get("system_prompt") or ""),
+                allowed_tools=body.get("allowed_tools") if isinstance(body.get("allowed_tools"), list) else None,
+            )
+        finally:
+            ag_store.close()
+
+    @fastapi_app.post("/api/agents/monitors/check")
+    async def api_check_monitors_now() -> dict[str, Any]:
+        from backend.brain.research_engine import WebMonitorStore
+
+        mon_store = WebMonitorStore()
+        try:
+            monitors = mon_store.list_monitors()
+            results = [await mon_store.check_monitor(m["id"]) for m in monitors]
+            return {"checked": len(results), "results": results}
+        finally:
+            mon_store.close()
+
+    @fastapi_app.get("/api/memory/history")
+    async def api_memory_history(limit: int = 30) -> dict[str, Any]:
+        return {"turns": orch.fact_store.get_recent_turns(limit=max(1, min(100, limit)))}
+
+    @fastapi_app.get("/api/planner")
+    async def api_planner_overview(date: str = "") -> dict[str, Any]:
+        import datetime as dt
+        from backend.brain.planner_engine import ProactivePlannerStore
+
+        target_day = date.strip() or dt.date.today().isoformat()
+        store = ProactivePlannerStore()
+        try:
+            return {
+                "date": target_day,
+                "events": store.list_events(),
+                "tasks": store.list_tasks(),
+                "goals": store.list_goals(),
+                "routines": store.list_routines(),
+                "conflicts": store.detect_conflicts(target_day),
+            }
+        finally:
+            store.close()
+
+    @fastapi_app.post("/api/planner/events")
+    async def api_planner_add_event(body: dict[str, Any]) -> dict[str, Any]:
+        from backend.brain.planner_engine import ProactivePlannerStore
+
+        store = ProactivePlannerStore()
+        try:
+            return store.add_event(
+                title=str(body.get("title") or ""),
+                event_date=str(body.get("event_date") or ""),
+                start_time=str(body.get("start_time") or "09:00"),
+                end_time=str(body.get("end_time") or ""),
+                location=str(body.get("location") or ""),
+                attendees=str(body.get("attendees") or ""),
+            )
+        finally:
+            store.close()
+
+    @fastapi_app.post("/api/planner/tasks")
+    async def api_planner_add_task(body: dict[str, Any]) -> dict[str, Any]:
+        from backend.brain.planner_engine import ProactivePlannerStore
+
+        store = ProactivePlannerStore()
+        try:
+            return store.add_task(
+                title=str(body.get("title") or ""),
+                priority=str(body.get("priority") or "medium"),
+                due_date=str(body.get("due_date") or ""),
+            )
+        finally:
+            store.close()
+
+    @fastapi_app.patch("/api/planner/tasks/{task_id}")
+    async def api_planner_patch_task(task_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        from backend.brain.planner_engine import ProactivePlannerStore
+
+        store = ProactivePlannerStore()
+        try:
+            return store.update_task(
+                task_id,
+                status=str(body.get("status") or ""),
+                priority=str(body.get("priority") or ""),
+                due_date=str(body.get("due_date") or ""),
+            )
+        finally:
+            store.close()
+
+    @fastapi_app.post("/api/planner/goals")
+    async def api_planner_upsert_goal(body: dict[str, Any]) -> dict[str, Any]:
+        from backend.brain.planner_engine import ProactivePlannerStore
+
+        store = ProactivePlannerStore()
+        try:
+            return store.upsert_goal(
+                title=str(body.get("title") or ""),
+                target_date=str(body.get("target_date") or ""),
+                progress_percent=int(body.get("progress_percent") or 0),
+                goal_id=str(body.get("goal_id") or ""),
+            )
+        finally:
+            store.close()
+
+    @fastapi_app.post("/api/planner/reschedule")
+    async def api_planner_reschedule(body: dict[str, Any] | None = None) -> dict[str, Any]:
+        from backend.brain.planner_engine import ProactivePlannerStore
+
+        store = ProactivePlannerStore()
+        try:
+            return store.reschedule_unfinished_tasks(reason=str((body or {}).get("reason") or "User triggered reschedule"))
+        finally:
+            store.close()
+
+    @fastapi_app.get("/api/notifications")
+    async def api_notifications_list() -> dict[str, Any]:
+        from backend.brain.planner_engine import ProactivePlannerStore
+
+        store = ProactivePlannerStore()
+        try:
+            return {
+                "unread_count": store.unread_notifications_count(),
+                "notifications": store.list_notifications(40),
+            }
+        finally:
+            store.close()
+
+    @fastapi_app.post("/api/notifications/read")
+    async def api_notifications_mark_read() -> dict[str, Any]:
+        from backend.brain.planner_engine import ProactivePlannerStore
+
+        store = ProactivePlannerStore()
+        try:
+            marked = store.mark_notifications_read()
+            return {"marked_read": marked, "unread_count": 0}
+        finally:
+            store.close()
+
+    @fastapi_app.get("/api/files")
+    async def api_files_browse(path: str = "") -> dict[str, Any]:
+        roots = [str(Path(r).expanduser().resolve()) for r in orch.settings.ALLOWLISTED_FOLDERS if Path(r).expanduser().is_dir()]
+        target = Path(path.strip()).expanduser().resolve() if path.strip() else (Path(roots[0]) if roots else REPO_ROOT)
+        if not orch.safety_gate.is_within_allowlisted_folder(target) or not target.is_dir():
+            target = Path(roots[0]) if roots else REPO_ROOT
+        entries = []
+        for item in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))[:120]:
+            if item.name.startswith(".") or item.name in ("node_modules", "__pycache__", ".venv"):
+                continue
+            try:
+                sz = item.stat().st_size if item.is_file() else 0
+            except OSError:
+                sz = 0
+            entries.append({"name": item.name, "path": str(item), "is_dir": item.is_dir(), "size_bytes": sz})
+        return {"roots": roots, "current_path": str(target), "entries": entries}
+
+    @fastapi_app.get("/api/files/preview")
+    async def api_files_preview(path: str) -> dict[str, Any]:
+        from backend.brain.knowledge_base import extract_document_data
+
+        target = Path(path.strip()).expanduser().resolve()
+        if not orch.safety_gate.is_within_allowlisted_folder(target) or not target.is_file():
+            return {"status": "ERROR", "error": "File is outside allowlisted folders or missing."}
+        data = extract_document_data(target)
+        return {"status": data.get("status"), "name": target.name, "preview": str(data.get("text") or "")[:6000], "error": data.get("error")}
+
+    @fastapi_app.get("/api/study")
+    async def api_study_overview() -> dict[str, Any]:
+        from backend.brain.study_engine import StudyAssistantStore
+
+        st = StudyAssistantStore()
+        try:
+            return {
+                "lectures": st.list_lectures(),
+                "progress": st.track_progress_and_weak_topics("summary"),
+            }
+        finally:
+            st.close()
 
     @fastapi_app.websocket("/ws/hud")
     async def ws_hud(websocket: WebSocket) -> None:

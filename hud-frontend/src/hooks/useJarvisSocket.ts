@@ -72,7 +72,40 @@ export interface AntigravityReportPayload {
   task_title?: string;
   summary: string;
   files_modified?: string[];
+  changed_files?: string[];
+  run_command?: string;
+  result_url?: string;
+  output_preview?: string;
   status?: string;
+}
+
+export interface SessionStepItem {
+  id: string;
+  index: number;
+  title: string;
+  detail: string;
+  status: "completed" | "active" | "pending" | "warning" | "error";
+  model?: string | null;
+  tool?: string | null;
+  timestamp: number;
+}
+
+export interface LiveSessionPayload {
+  session_id: string;
+  app_target: string;
+  prompt: string;
+  workspace?: string | null;
+  backend_used: string;
+  model_used: string;
+  status: "RUNNING" | "AWAITING_CONFIRMATION" | "WAITING_FOR_ANTIGRAVITY" | "COMPLETED" | "ERROR";
+  started_at: number;
+  what_happened: string;
+  what_is_next: string;
+  steps: SessionStepItem[];
+  changed_files?: string[];
+  result_url?: string | null;
+  output_preview?: string | null;
+  show_popup?: boolean;
 }
 
 const DEFAULT_WS_URL =
@@ -100,6 +133,16 @@ export function useJarvisSocket(audioAnalyzer?: AudioAnalyzerController) {
   const [toolStatus, setToolStatus] = useState<ToolStatusPayload | null>(null);
   const [systemMetrics, setSystemMetrics] = useState<SystemMetricsPayload | null>(null);
   const [antigravityReport, setAntigravityReport] = useState<AntigravityReportPayload | null>(null);
+  const [liveSession, setLiveSession] = useState<LiveSessionPayload | null>(null);
+  const [sessionOpen, setSessionOpen] = useState(false);
+  const [recordingVoice, setRecordingVoice] = useState(false);
+  const [unreadNotifications, setUnreadNotifications] = useState(0);
+
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const micCtxRef = useRef<AudioContext | null>(null);
+  const micProcRef = useRef<ScriptProcessorNode | null>(null);
+  const micChunksRef = useRef<Float32Array[]>([]);
+  const micSilenceTimerRef = useRef<number | null>(null);
 
   const sendAction = useCallback((action: string, payload: Record<string, unknown> = {}) => {
     const ws = wsRef.current;
@@ -108,10 +151,119 @@ export function useJarvisSocket(audioAnalyzer?: AudioAnalyzerController) {
     return true;
   }, []);
 
+  const stopBrowserVoiceCapture = useCallback(
+    (sendAudio: boolean = true) => {
+      if (micSilenceTimerRef.current !== null) {
+        window.clearInterval(micSilenceTimerRef.current);
+        micSilenceTimerRef.current = null;
+      }
+      if (micProcRef.current) {
+        micProcRef.current.disconnect();
+        micProcRef.current = null;
+      }
+      const srcRate = micCtxRef.current?.sampleRate || 48000;
+      if (micCtxRef.current) {
+        void micCtxRef.current.close();
+        micCtxRef.current = null;
+      }
+      if (micStreamRef.current) {
+        micStreamRef.current.getTracks().forEach((t) => t.stop());
+        micStreamRef.current = null;
+      }
+      setRecordingVoice(false);
+
+      const rawChunks = micChunksRef.current;
+      micChunksRef.current = [];
+      if (!sendAudio || rawChunks.length === 0) return;
+
+      // Merge Float32 samples and downsample to 16 kHz Int16 PCM
+      let totalLen = 0;
+      for (const c of rawChunks) totalLen += c.length;
+      if (totalLen < srcRate * 0.25) return;
+      const merged = new Float32Array(totalLen);
+      let off = 0;
+      for (const c of rawChunks) {
+        merged.set(c, off);
+        off += c.length;
+      }
+      const targetRate = 16000;
+      const ratio = srcRate / targetRate;
+      const outLen = Math.max(1, Math.floor(merged.length / ratio));
+      const int16 = new Int16Array(outLen);
+      for (let i = 0; i < outLen; i++) {
+        const s = Math.max(-1, Math.min(1, merged[Math.min(merged.length - 1, Math.floor(i * ratio))] || 0));
+        int16[i] = s < 0 ? s * 32768 : s * 32767;
+      }
+      const bytes = new Uint8Array(int16.buffer);
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      sendAction("AUDIO_COMMAND", { pcm16_b64: window.btoa(bin), sample_rate: targetRate });
+    },
+    [sendAction]
+  );
+
   const triggerListen = useCallback(() => {
     audioRef.current?.stopAudio();
+    if (recordingVoice) {
+      stopBrowserVoiceCapture(true);
+      return;
+    }
     sendAction("TRIGGER_LISTEN");
-  }, [sendAction]);
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      return;
+    }
+    void navigator.mediaDevices
+      .getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      })
+      .then((stream) => {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        const ctx = new AudioCtx();
+        const source = ctx.createMediaStreamSource(stream);
+        const proc = ctx.createScriptProcessor(4096, 1, 1);
+        micStreamRef.current = stream;
+        micCtxRef.current = ctx;
+        micProcRef.current = proc;
+        micChunksRef.current = [];
+        setRecordingVoice(true);
+
+        let heardSpeech = false;
+        let lastSpeechTs = Date.now();
+        const startedTs = Date.now();
+
+        proc.onaudioprocess = (ev) => {
+          const input = ev.inputBuffer.getChannelData(0);
+          micChunksRef.current.push(new Float32Array(input));
+          let peak = 0;
+          for (let i = 0; i < input.length; i++) {
+            const v = Math.abs(input[i]);
+            if (v > peak) peak = v;
+          }
+          if (peak > 0.015) {
+            heardSpeech = true;
+            lastSpeechTs = Date.now();
+          }
+        };
+        source.connect(proc);
+        proc.connect(ctx.destination);
+
+        micSilenceTimerRef.current = window.setInterval(() => {
+          const elapsed = Date.now() - startedTs;
+          const silentMs = Date.now() - lastSpeechTs;
+          if ((heardSpeech && silentMs >= 1300) || (!heardSpeech && elapsed >= 6500) || elapsed >= 18000) {
+            stopBrowserVoiceCapture(heardSpeech);
+            if (!heardSpeech) {
+              sendAction("CANCEL_LISTEN");
+            }
+          }
+        }, 200);
+      })
+      .catch(() => {
+        // Fallback silently to backend PortAudio TRIGGER_LISTEN
+      });
+  }, [recordingVoice, sendAction, stopBrowserVoiceCapture]);
 
   const sendTextPrompt = useCallback(
     (text: string) => {
@@ -266,6 +418,18 @@ export function useJarvisSocket(audioAnalyzer?: AudioAnalyzerController) {
                 }
                 if (statusObj.tool && statusObj.tool !== "microphone") {
                   setToolStatus(statusObj);
+                  if (statusObj.status === "AWAITING_CONFIRMATION") {
+                    setLiveSession((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            status: "AWAITING_CONFIRMATION",
+                            what_happened: `Awaiting user approval for ${statusObj.tool}`,
+                            what_is_next: "Approve or reject in the Safety Authorization modal",
+                          }
+                        : prev
+                    );
+                  }
                 }
                 break;
               }
@@ -275,6 +439,22 @@ export function useJarvisSocket(audioAnalyzer?: AudioAnalyzerController) {
               }
               case "ANTIGRAVITY_REPORT": {
                 setAntigravityReport(payload as unknown as AntigravityReportPayload);
+                break;
+              }
+              case "SESSION_UPDATE": {
+                const sessionPayload = payload as unknown as LiveSessionPayload;
+                setLiveSession(sessionPayload);
+                if (sessionPayload.show_popup !== false) {
+                  setSessionOpen(true);
+                }
+                break;
+              }
+              case "NOTIFICATION": {
+                if (typeof payload.unread_count === "number") {
+                  setUnreadNotifications(payload.unread_count);
+                } else {
+                  setUnreadNotifications((c) => c + 1);
+                }
                 break;
               }
               default:
@@ -340,6 +520,12 @@ export function useJarvisSocket(audioAnalyzer?: AudioAnalyzerController) {
     systemMetrics,
     antigravityReport,
     dismissAntigravityReport: () => setAntigravityReport(null),
+    liveSession,
+    sessionOpen,
+    setSessionOpen,
+    recordingVoice,
+    unreadNotifications,
+    setUnreadNotifications,
     triggerListen,
     sendTextPrompt,
     sendConfirmation,

@@ -4,8 +4,13 @@ import dynamic from "next/dynamic";
 import { FormEvent, useEffect, useState } from "react";
 import {
   Activity,
+  Bell,
+  Bot,
+  Brain,
+  Calendar,
   Cpu,
   Eye,
+  FolderOpen,
   Layers,
   MessageSquare,
   Mic,
@@ -26,6 +31,13 @@ import { useJarvisSocket, type AssistantState } from "@/hooks/useJarvisSocket";
 import { LiveCaptions } from "@/components/LiveCaptions";
 import { VisualCanvas } from "@/components/VisualCanvas";
 import { SafetyModal } from "@/components/SafetyModal";
+import { SessionStepsModal } from "@/components/SessionStepsModal";
+import { MemoryModal } from "@/components/MemoryModal";
+import { AgentsModal } from "@/components/AgentsModal";
+import { PlannerModal } from "@/components/PlannerModal";
+import { FileExplorerModal } from "@/components/FileExplorerModal";
+import { NotificationsModal } from "@/components/NotificationsModal";
+import { DashboardWidgets } from "@/components/DashboardWidgets";
 
 const ParticleCore3D = dynamic(
   () => import("@/components/ParticleCore3D").then((m) => m.ParticleCore3D),
@@ -48,8 +60,39 @@ export default function HudPage() {
 
   const [showBackdrop, setShowBackdrop] = useState(true);
   const [promptOpen, setPromptOpen] = useState(false);
+  const [memoryOpen, setMemoryOpen] = useState(false);
+  const [agentsOpen, setAgentsOpen] = useState(false);
+  const [plannerOpen, setPlannerOpen] = useState(false);
+  const [filesOpen, setFilesOpen] = useState(false);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [visibleWidgets, setVisibleWidgets] = useState<{ schedule: boolean; tasks: boolean; telemetry: boolean }>({
+    schedule: true,
+    tasks: true,
+    telemetry: true,
+  });
   const [promptInput, setPromptInput] = useState("");
   const [webglRenderer, setWebglRenderer] = useState<string>("");
+
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem("jarvis_dashboard_widgets");
+      if (saved) setVisibleWidgets(JSON.parse(saved));
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const toggleWidget = (key: "schedule" | "tasks" | "telemetry") => {
+    setVisibleWidgets((prev) => {
+      const next = { ...prev, [key]: !prev[key] };
+      try {
+        window.localStorage.setItem("jarvis_dashboard_widgets", JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
 
   useEffect(() => {
     if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
@@ -208,7 +251,7 @@ export default function HudPage() {
       {jarvis.antigravityReport && (
         <div className="pointer-events-auto relative z-30 mx-auto mt-3 w-full max-w-xl px-4">
           <div className="flex items-start justify-between gap-3 rounded-2xl border border-hud-emerald/50 bg-[#041814]/90 p-4 backdrop-blur-xl shadow-hud-emerald">
-            <div>
+            <div className="min-w-0 flex-1">
               <span className="block font-mono text-[10px] uppercase tracking-widest text-hud-emerald">
                 ANTIGRAVITY IDE REPORT // {jarvis.antigravityReport.status || "COMPLETED"}
               </span>
@@ -220,6 +263,36 @@ export default function HudPage() {
               <p className="mt-1 text-xs text-slate-200 leading-relaxed">
                 {jarvis.antigravityReport.summary}
               </p>
+              {((jarvis.antigravityReport.changed_files?.length ?? 0) > 0 ||
+                (jarvis.antigravityReport.files_modified?.length ?? 0) > 0) && (
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {(jarvis.antigravityReport.changed_files || jarvis.antigravityReport.files_modified || [])
+                    .slice(0, 6)
+                    .map((f) => (
+                      <span
+                        key={f}
+                        className="rounded-md border border-hud-emerald/30 bg-emerald-950/60 px-2 py-0.5 font-mono text-[10px] text-emerald-200"
+                      >
+                        {f}
+                      </span>
+                    ))}
+                </div>
+              )}
+              {jarvis.antigravityReport.output_preview && (
+                <pre className="mt-2 max-h-24 overflow-auto rounded-lg border border-emerald-500/25 bg-black/50 p-2 font-mono text-[10px] text-slate-300">
+                  {jarvis.antigravityReport.output_preview}
+                </pre>
+              )}
+              {jarvis.antigravityReport.result_url && (
+                <a
+                  href={jarvis.antigravityReport.result_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="mt-2 inline-flex items-center gap-1 rounded-lg border border-hud-cyan/40 bg-hud-cyan/15 px-2.5 py-1 font-mono text-[11px] text-hud-cyan hover:bg-hud-cyan/25"
+                >
+                  Open Live Result: {jarvis.antigravityReport.result_url}
+                </a>
+              )}
             </div>
             <button
               type="button"
@@ -276,19 +349,34 @@ export default function HudPage() {
           </form>
         )}
 
+        {/* Customizable Dashboard Widgets */}
+        <DashboardWidgets
+          visibleWidgets={visibleWidgets}
+          onToggleWidget={toggleWidget}
+          vramSummary={
+            jarvis.systemMetrics
+              ? `CPU ${jarvis.systemMetrics.cpu_percent}% · RAM ${jarvis.systemMetrics.ram_percent}%`
+              : "Telemetry Standby"
+          }
+        />
+
         {/* Control Dock */}
-        <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-2.5 rounded-2xl border border-hud-cyan/30 bg-[#040d1a]/85 px-4 py-2.5 backdrop-blur-xl shadow-hud-cyan">
+        <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-2 rounded-2xl border border-hud-cyan/30 bg-[#040d1a]/85 px-3.5 py-2.5 backdrop-blur-xl shadow-hud-cyan">
           <button
             type="button"
             onClick={() => {
               void audio.unlockAudio();
               jarvis.triggerListen();
             }}
-            className="flex items-center gap-1.5 rounded-xl border border-hud-cyan/50 bg-hud-cyan/15 px-3.5 py-1.5 font-mono text-xs font-semibold text-hud-cyan hover:bg-hud-cyan/25 transition"
-            title="Trigger Wake / Push-to-Talk (Alt+Space)"
+            className={`flex items-center gap-1.5 rounded-xl border px-3.5 py-1.5 font-mono text-xs font-semibold transition ${
+              jarvis.recordingVoice
+                ? "border-rose-400 bg-rose-500/25 text-rose-200 animate-pulse"
+                : "border-hud-cyan/50 bg-hud-cyan/15 text-hud-cyan hover:bg-hud-cyan/25"
+            }`}
+            title="Voice Command Push-to-Talk (Click or Alt+Space; clicks again to send immediately)"
           >
             <Radio className="h-3.5 w-3.5" />
-            LISTEN
+            {jarvis.recordingVoice ? "SEND VOICE" : "LISTEN"}
           </button>
 
           <button
@@ -348,6 +436,124 @@ export default function HudPage() {
 
           <button
             type="button"
+            onClick={() => {
+              void audio.unlockAudio();
+              jarvis.sendTextPrompt(
+                "Give me my morning briefing with weather, system health, and reminders."
+              );
+            }}
+            className="flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900/50 px-3 py-1.5 font-mono text-xs text-slate-300 transition hover:border-hud-amber/50 hover:text-amber-200"
+            title="Run Morning Briefing"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            BRIEF
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              void audio.unlockAudio();
+              jarvis.sendTextPrompt("Look at my screen and summarize what is open.");
+            }}
+            className="flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900/50 px-3 py-1.5 font-mono text-xs text-slate-300 transition hover:border-hud-cyan/50 hover:text-cyan-200"
+            title="Analyze Current Screen"
+          >
+            <Eye className="h-3.5 w-3.5" />
+            SCREEN
+          </button>
+
+          <button
+            type="button"
+            onClick={() => jarvis.setSessionOpen((prev) => !prev)}
+            disabled={!jarvis.liveSession}
+            className={`flex items-center gap-1.5 rounded-xl border px-3 py-1.5 font-mono text-xs transition ${
+              jarvis.sessionOpen
+                ? "border-hud-emerald/60 bg-hud-emerald/20 text-emerald-200"
+                : "border-slate-700 bg-slate-900/50 text-slate-300 hover:border-hud-emerald/40 disabled:opacity-40"
+            }`}
+            title="Toggle Live Execution Session & Steps"
+          >
+            <Terminal className="h-3.5 w-3.5" />
+            SESSION
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setMemoryOpen(true)}
+            className={`flex items-center gap-1.5 rounded-xl border px-3 py-1.5 font-mono text-xs transition ${
+              memoryOpen
+                ? "border-hud-cyan/60 bg-hud-cyan/20 text-cyan-200"
+                : "border-slate-700 bg-slate-900/50 text-slate-300 hover:border-hud-cyan/40 hover:text-white"
+            }`}
+            title="Inspect & Edit Personal Memory, Project Scopes, Search History & Daily Summary"
+          >
+            <Brain className="h-3.5 w-3.5" />
+            MEMORY
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setAgentsOpen(true)}
+            className={`flex items-center gap-1.5 rounded-xl border px-3 py-1.5 font-mono text-xs transition ${
+              agentsOpen
+                ? "border-hud-emerald/60 bg-hud-emerald/20 text-emerald-200"
+                : "border-slate-700 bg-slate-900/50 text-slate-300 hover:border-hud-emerald/40 hover:text-white"
+            }`}
+            title="Sub-Agents, Inter-Agent Pipelines & Website/Competitor Monitors"
+          >
+            <Bot className="h-3.5 w-3.5" />
+            AGENTS
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setPlannerOpen(true)}
+            className={`flex items-center gap-1.5 rounded-xl border px-3 py-1.5 font-mono text-xs transition ${
+              plannerOpen
+                ? "border-hud-cyan/60 bg-hud-cyan/20 text-cyan-200"
+                : "border-slate-700 bg-slate-900/50 text-slate-300 hover:border-hud-cyan/40 hover:text-white"
+            }`}
+            title="Interactive Calendar, Tasks, Goals & Approved Routines"
+          >
+            <Calendar className="h-3.5 w-3.5" />
+            PLANNER
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setFilesOpen(true)}
+            className={`flex items-center gap-1.5 rounded-xl border px-3 py-1.5 font-mono text-xs transition ${
+              filesOpen
+                ? "border-hud-cyan/60 bg-hud-cyan/20 text-cyan-200"
+                : "border-slate-700 bg-slate-900/50 text-slate-300 hover:border-hud-cyan/40 hover:text-white"
+            }`}
+            title="File Explorer & Document Inspector"
+          >
+            <FolderOpen className="h-3.5 w-3.5" />
+            FILES
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setNotificationsOpen(true)}
+            className={`relative flex items-center gap-1.5 rounded-xl border px-3 py-1.5 font-mono text-xs transition ${
+              notificationsOpen
+                ? "border-hud-amber/60 bg-amber-500/20 text-amber-200"
+                : "border-slate-700 bg-slate-900/50 text-slate-300 hover:border-hud-amber/40 hover:text-amber-100"
+            }`}
+            title="Proactive Notifications Center"
+          >
+            <Bell className="h-3.5 w-3.5" />
+            ALERTS
+            {jarvis.unreadNotifications > 0 && (
+              <span className="rounded-full bg-amber-400 px-1.5 py-0.2 font-mono text-[10px] font-bold text-slate-950">
+                {jarvis.unreadNotifications}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
             onClick={jarvis.resetMemory}
             className="flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900/50 px-3 py-1.5 font-mono text-xs text-slate-300 hover:border-hud-cyan/40 hover:text-white transition"
             title="Clear Short-Term Conversation Window (Preserves SQLite Facts)"
@@ -367,6 +573,36 @@ export default function HudPage() {
           </button>
         </div>
       </footer>
+
+      {/* Live Antigravity & App Session Steps Popup */}
+      <SessionStepsModal
+        session={jarvis.liveSession}
+        open={jarvis.sessionOpen}
+        onClose={() => jarvis.setSessionOpen(false)}
+      />
+
+      {/* Personal Memory & Activity Vault */}
+      <MemoryModal open={memoryOpen} onClose={() => setMemoryOpen(false)} />
+
+      {/* Sub-Agents, Pipelines & Web Monitors */}
+      <AgentsModal open={agentsOpen} onClose={() => setAgentsOpen(false)} />
+
+      {/* Interactive Calendar, Tasks, Goals & Routines */}
+      <PlannerModal open={plannerOpen} onClose={() => setPlannerOpen(false)} />
+
+      {/* Laptop File Explorer */}
+      <FileExplorerModal
+        open={filesOpen}
+        onClose={() => setFilesOpen(false)}
+        onAskJarvis={(prompt) => jarvis.sendTextPrompt(prompt)}
+      />
+
+      {/* Proactive Notifications Center */}
+      <NotificationsModal
+        open={notificationsOpen}
+        onClose={() => setNotificationsOpen(false)}
+        onUnreadChange={jarvis.setUnreadNotifications}
+      />
 
       {/* High-Risk Tool Pre-Execution Confirmation Modal */}
       <SafetyModal

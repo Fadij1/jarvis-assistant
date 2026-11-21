@@ -1,42 +1,63 @@
 {
   "mcpServers": {
     "desktop-filesystem": {
-      "command": "npx",
+      "command": "C:/Users/Marti/AppData/Roaming/npm/mcp-server-filesystem.cmd",
       "args": [
-        "-y",
-        "@modelcontextprotocol/server-filesystem",
-        "C:/Users/fadij/Desktop/JarvisWorkspace",
-        "C:/Users/fadij/Desktop/Projects",
-        "C:/Users/fadij/Documents/JarvisNotes"
+        "C:/Users/Marti/OneDrive - University of East London/Desktop/jarvis-assistant",
+        "C:/Users/Marti/OneDrive - University of East London/Desktop",
+        "C:/Users/Marti/OneDrive - University of East London/Documents",
+        "C:/Users/Marti/Documents",
+        "C:/Users/Marti/Downloads"
       ],
       "env": {}
     },
     "laptop-system": {
-      "command": "C:/Users/fadij/Desktop/jarvis-assistant/.venv/Scripts/python.exe",
+      "command": "C:/Users/Marti/OneDrive - University of East London/Desktop/jarvis-assistant/.venv/Scripts/python.exe",
       "args": [
-        "C:/Users/fadij/Desktop/jarvis-assistant/backend/mcp_client/custom_servers/system_mcp.py"
+        "C:/Users/Marti/OneDrive - University of East London/Desktop/jarvis-assistant/backend/mcp_client/custom_servers/system_mcp.py"
       ],
       "env": {}
     },
     "google-workspace": {
-      "command": "C:/Users/fadij/Desktop/jarvis-assistant/.venv/Scripts/python.exe",
+      "command": "C:/Users/Marti/OneDrive - University of East London/Desktop/jarvis-assistant/.venv/Scripts/python.exe",
       "args": [
-        "C:/Users/fadij/Desktop/jarvis-assistant/backend/mcp_client/custom_servers/workspace_mcp.py"
+        "C:/Users/Marti/OneDrive - University of East London/Desktop/jarvis-assistant/backend/mcp_client/custom_servers/workspace_mcp.py"
       ],
       "env": {}
     },
     "antigravity-ide": {
-      "command": "C:/Users/fadij/Desktop/jarvis-assistant/.venv/Scripts/python.exe",
+      "command": "C:/Users/Marti/OneDrive - University of East London/Desktop/jarvis-assistant/.venv/Scripts/python.exe",
       "args": [
-        "C:/Users/fadij/Desktop/jarvis-assistant/backend/mcp_client/custom_servers/antigravity_mcp.py"
+        "C:/Users/Marti/OneDrive - University of East London/Desktop/jarvis-assistant/backend/mcp_client/custom_servers/antigravity_mcp.py"
+      ],
+      "env": {}
+    },
+    "intelligence-docs-memory": {
+      "command": "C:/Users/Marti/OneDrive - University of East London/Desktop/jarvis-assistant/.venv/Scripts/python.exe",
+      "args": [
+        "C:/Users/Marti/OneDrive - University of East London/Desktop/jarvis-assistant/backend/mcp_client/custom_servers/intelligence_mcp.py"
+      ],
+      "env": {}
+    },
+    "agents-and-research": {
+      "command": "C:/Users/Marti/OneDrive - University of East London/Desktop/jarvis-assistant/.venv/Scripts/python.exe",
+      "args": [
+        "C:/Users/Marti/OneDrive - University of East London/Desktop/jarvis-assistant/backend/mcp_client/custom_servers/agents_research_mcp.py"
+      ],
+      "env": {}
+    },
+    "planner-and-study": {
+      "command": "C:/Users/Marti/OneDrive - University of East London/Desktop/jarvis-assistant/.venv/Scripts/python.exe",
+      "args": [
+        "C:/Users/Marti/OneDrive - University of East London/Desktop/jarvis-assistant/backend/mcp_client/custom_servers/planner_study_mcp.py"
       ],
       "env": {}
     },
     "whatsapp": {
       "disabled": true,
-      "command": "C:/Users/fadij/Desktop/jarvis-assistant/.venv/Scripts/python.exe",
+      "command": "C:/Users/Marti/OneDrive - University of East London/Desktop/jarvis-assistant/.venv/Scripts/python.exe",
       "args": [
-        "C:/Users/fadij/Desktop/jarvis-assistant/services/whatsapp-mcp/whatsapp-mcp-server/main.py"
+        "C:/Users/Marti/OneDrive - University of East London/Desktop/jarvis-assistant/services/whatsapp-mcp/whatsapp-mcp-server/main.py"
       ],
       "env": {}
     }

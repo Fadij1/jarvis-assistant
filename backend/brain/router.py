@@ -1,3 +1,4 @@
+
 """Cloud LLM orchestrator router using Groq and OpenRouter (with English-only prompt enforcement)."""
 
 from __future__ import annotations
@@ -17,6 +18,10 @@ from backend.brain.prompts import (
     build_system_prompt,
     parse_jarvis_output,
     strip_thinking_tags,
+)
+from backend.brain.session_tracker import (
+    SessionProgressTracker,
+    attach_session_to_watched_workspace,
 )
 from backend.config import Settings, is_secret_configured
 
@@ -60,6 +65,12 @@ OPENROUTER_FALLBACK_MODELS = [
     "cohere/north-mini-code:free",
 ]
 
+GEMINI_FALLBACK_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3.8-flash",
+]
+
 _TRANSLATION_SYSTEM_PROMPT = (
     "You are an accurate Egyptian Arabic (Masri) + English code-switched translator. Translate the user's "
     "spoken transcript into clear, natural English. Users frequently mix Egyptian Arabic grammar with "
@@ -68,6 +79,26 @@ _TRANSLATION_SYSTEM_PROMPT = (
     "'الساعةكام' -> 'What time is it right now?', 'عاملايه' -> 'How are you doing?', 'ياجارفيس' -> 'Jarvis'). "
     "Preserve all English technical terms, folder names, and app names verbatim. Output ONLY the English translation."
 )
+
+
+def _serialize_tool_call(tc: Any) -> dict[str, Any]:
+    """Serialize an OpenAI-compatible tool call while preserving Gemini thought_signature extra_content."""
+    entry: dict[str, Any] = {
+        "id": tc.id,
+        "type": "function",
+        "function": {
+            "name": tc.function.name,
+            "arguments": tc.function.arguments,
+        },
+    }
+    extra_content = getattr(tc, "extra_content", None)
+    if extra_content is None:
+        model_extra = getattr(tc, "model_extra", None)
+        if isinstance(model_extra, dict):
+            extra_content = model_extra.get("extra_content")
+    if extra_content is not None:
+        entry["extra_content"] = extra_content
+    return entry
 
 
 class HybridBrainRouter:
@@ -83,7 +114,8 @@ class HybridBrainRouter:
         *,
         groq_client: Any | None = None,
         openrouter_client: Any | None = None,
-        max_tool_hops: int = 6,
+        gemini_client: Any | None = None,
+        max_tool_hops: int = 12,
     ) -> None:
         self.settings = settings
         self.mcp_manager = mcp_manager
@@ -120,29 +152,54 @@ class HybridBrainRouter:
                 else None
             )
         )
+        self.gemini_client = (
+            gemini_client
+            if gemini_client is not None
+            else (
+                AsyncOpenAI(
+                    api_key=settings.GEMINI_API_KEY,
+                    base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+                    max_retries=0,
+                    timeout=15.0,
+                )
+                if is_secret_configured(settings.GEMINI_API_KEY)
+                else None
+            )
+        )
 
     def select_backend(self, stt_meta: dict[str, Any] | None, user_text: str) -> str:
-        """Choose 'GROQ' for fast daily orchestration/tools or 'OPENROUTER' for complex/diagram turns."""
+        """Choose between 'GEMINI', 'GROQ', or 'OPENROUTER' based on config and turn characteristics."""
         meta = stt_meta or {}
         text_lower = user_text.lower()
         word_count = len(user_text.split())
 
+        primary = (self.settings.LLM_PRIMARY_PROVIDER or "").lower()
+        if primary == "gemini" and self.gemini_client is not None:
+            return "GEMINI"
+        if primary == "groq" and self.groq_client is not None:
+            return "GROQ"
+        if primary == "openrouter" and self.openrouter_client is not None:
+            return "OPENROUTER"
+
         if any(kw in text_lower for kw in _DIAGRAM_KEYWORDS):
             if self.openrouter_client is not None:
                 return "OPENROUTER"
+            if self.gemini_client is not None:
+                return "GEMINI"
 
         if (meta.get("contains_arabic", False) or contains_arabic_text(user_text)) and word_count > 8:
+            if self.gemini_client is not None:
+                return "GEMINI"
             if self.openrouter_client is not None:
                 return "OPENROUTER"
 
-        if self.settings.LLM_PRIMARY_PROVIDER.lower() == "openrouter" and self.openrouter_client is not None:
-            return "OPENROUTER"
-
+        if self.gemini_client is not None:
+            return "GEMINI"
         if self.groq_client is not None:
             return "GROQ"
         if self.openrouter_client is not None:
             return "OPENROUTER"
-        raise RuntimeError("Neither GROQ_API_KEY nor OPENROUTER_API_KEY is configured.")
+        raise RuntimeError("No LLM API key configured (set GEMINI_API_KEY, GROQ_API_KEY, or OPENROUTER_API_KEY).")
 
     async def ensure_english_input(self, user_text: str) -> str:
         """Guarantee that JARVIS always receives the user's message in English (never Arabic)."""
@@ -154,8 +211,8 @@ class HybridBrainRouter:
             {"role": "system", "content": _TRANSLATION_SYSTEM_PROMPT},
             {"role": "user", "content": clean},
         ]
-        # Prefer fast Groq or OpenRouter to translate into English before hitting JARVIS brain
-        for backend in ("GROQ", "OPENROUTER"):
+        # Prefer available LLM backend to translate into English before hitting JARVIS brain
+        for backend in ("GEMINI", "GROQ", "OPENROUTER"):
             try:
                 resp, _model = await self._create_completion(
                     backend,
@@ -216,6 +273,16 @@ class HybridBrainRouter:
         )
         tools = self._get_available_tools()
         executed_tools: list[dict[str, Any]] = []
+        initial_model = (
+            self.settings.GEMINI_FLASH_MODEL
+            if preferred_backend == "GEMINI"
+            else (
+                self.settings.GROQ_MODEL
+                if preferred_backend == "GROQ"
+                else self.settings.OPENROUTER_MODEL
+            )
+        )
+        tracker = SessionProgressTracker(english_user_text, preferred_backend, initial_model)
 
         # Fast-path live hardware telemetry: execute system_get_stats directly once so
         # the LLM answers in a single hop with guaranteed fresh numbers (never stale history).
@@ -226,9 +293,13 @@ class HybridBrainRouter:
         if "system_get_stats" in available_tool_names and any(
             kw in lower_q for kw in _LIVE_TELEMETRY_KEYWORDS
         ):
+            step_id = tracker.start_tool_step("system_get_stats", {})
+            await tracker.emit(ws_broadcast_fn)
             stats_res = await self._execute_mcp_tool(
                 "system_get_stats", {}, ws_broadcast_fn, telegram_notify_fn
             )
+            tracker.finish_tool_step(step_id, "system_get_stats", {}, stats_res)
+            await tracker.emit(ws_broadcast_fn)
             executed_tools.append({"name": "system_get_stats", "arguments": {}, "result": stats_res})
             messages[-1] = {
                 "role": "user",
@@ -240,7 +311,7 @@ class HybridBrainRouter:
             }
 
         backend_used = preferred_backend
-        model_used = ""
+        model_used = initial_model
         final_content = ""
 
         for _hop in range(self.max_tool_hops):
@@ -256,33 +327,35 @@ class HybridBrainRouter:
                 final_content = msg.content or ""
                 break
 
+            if _hop == 0:
+                tracker.complete_analysis([tc.function.name for tc in tool_calls], backend_used, model_used)
+            else:
+                tracker.update_model(backend_used, model_used)
+            await tracker.emit(ws_broadcast_fn)
+
             assistant_msg: dict[str, Any] = {
                 "role": "assistant",
                 "content": msg.content or "",
-                "tool_calls": [
-                    {
-                        "id": tc.id,
-                        "type": "function",
-                        "function": {
-                            "name": tc.function.name,
-                            "arguments": tc.function.arguments,
-                        },
-                    }
-                    for tc in tool_calls
-                ],
+                "tool_calls": [_serialize_tool_call(tc) for tc in tool_calls],
             }
             messages.append(assistant_msg)
 
+            last_tool_name = ""
             for tc in tool_calls:
                 t_name = tc.function.name
+                last_tool_name = t_name
                 try:
                     t_args = json.loads(tc.function.arguments or "{}")
                 except json.JSONDecodeError:
                     t_args = {}
 
+                step_id = tracker.start_tool_step(t_name, t_args)
+                await tracker.emit(ws_broadcast_fn)
                 tool_result = await self._execute_mcp_tool(
                     t_name, t_args, ws_broadcast_fn, telegram_notify_fn
                 )
+                tracker.finish_tool_step(step_id, t_name, t_args, tool_result)
+                await tracker.emit(ws_broadcast_fn)
                 executed_tools.append({"name": t_name, "arguments": t_args, "result": tool_result})
                 messages.append(
                     {
@@ -292,7 +365,19 @@ class HybridBrainRouter:
                     }
                 )
 
+            if _hop + 1 < self.max_tool_hops:
+                tracker.add_reasoning_step(
+                    backend_used,
+                    model_used,
+                    f"Evaluating {last_tool_name} result and planning next step",
+                )
+                await tracker.emit(ws_broadcast_fn)
+
         parsed: JarvisTurnOutput = parse_jarvis_output(final_content)
+        tracker.finalize(parsed.spoken_response, backend_used, model_used)
+        await tracker.emit(ws_broadcast_fn)
+        if tracker.waiting_for_antigravity and tracker.workspace:
+            attach_session_to_watched_workspace(tracker.workspace, tracker.to_payload())
         if parsed.memory_updates:
             saved_count = self.fact_store.upsert_facts(parsed.memory_updates)
             logger.info("Persisted %d SQLite fact(s) to long-term memory.", saved_count)
@@ -345,13 +430,17 @@ class HybridBrainRouter:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
     ) -> tuple[Any, str, str]:
-        order = (
-            ["GROQ", "OPENROUTER"]
-            if preferred_backend == "GROQ"
-            else ["OPENROUTER", "GROQ"]
-        )
+        all_backends = ["GEMINI", "GROQ", "OPENROUTER"]
+        order = [preferred_backend] + [b for b in all_backends if b != preferred_backend]
         last_exc: Exception | None = None
         for backend in order:
+            client = (
+                self.gemini_client
+                if backend == "GEMINI"
+                else (self.groq_client if backend == "GROQ" else self.openrouter_client)
+            )
+            if client is None:
+                continue
             try:
                 resp, model_id = await self._create_completion(
                     backend,
@@ -372,7 +461,14 @@ class HybridBrainRouter:
         tools: list[dict[str, Any]] | None,
         reasoning_effort: str | None = None,
     ) -> tuple[Any, str]:
-        if backend == "GROQ":
+        if backend == "GEMINI":
+            if self.gemini_client is None:
+                raise RuntimeError("Gemini client is not configured.")
+            client = self.gemini_client
+            candidates = [self.settings.GEMINI_FLASH_MODEL] + [
+                m for m in GEMINI_FALLBACK_MODELS if m != self.settings.GEMINI_FLASH_MODEL
+            ]
+        elif backend == "GROQ":
             if self.groq_client is None:
                 raise RuntimeError("Groq client is not configured.")
             client = self.groq_client
@@ -393,7 +489,7 @@ class HybridBrainRouter:
                 "model": model_id,
                 "messages": messages,
                 "temperature": 0.2,
-                "max_tokens": 512,
+                "max_tokens": 1536 if backend == "GEMINI" else 512,
             }
             if tools:
                 kwargs["tools"] = tools

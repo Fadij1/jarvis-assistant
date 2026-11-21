@@ -35,10 +35,12 @@ class WakeWordAndVADEngine:
         vad_model: Any | None = None,
         barge_in_cooldown_sec: float = 0.4,
         wake_on_vad: bool = False,
+        on_listen_timeout: Callable[[], Any] | None = None,
     ) -> None:
         self.settings = settings
         self.on_wake_detected = on_wake_detected
         self.on_utterance_ready = on_utterance_ready
+        self.on_listen_timeout = on_listen_timeout
         self.loop = loop
         self.barge_in_cooldown_sec = barge_in_cooldown_sec
         self.wake_on_vad = wake_on_vad
@@ -86,8 +88,8 @@ class WakeWordAndVADEngine:
     def _normalize_chunk(self, pcm: np.ndarray) -> np.ndarray:
         """Apply smooth automatic gain control so quiet normal speech triggers VAD & wake word cleanly."""
         peak = float(np.max(np.abs(pcm))) / 32768.0
-        if peak >= 0.004:
-            target_gain = min(12.0, max(1.0, 0.45 / peak))
+        if peak >= 0.0008:
+            target_gain = min(30.0, max(1.0, 0.45 / peak))
             # Fast attack for incoming quiet voice, gentle release so gain doesn't pump noise
             alpha = 0.65 if target_gain >= self._agc_gain else 0.25
             self._agc_gain = self._agc_gain + alpha * (target_gain - self._agc_gain)
@@ -207,9 +209,16 @@ class WakeWordAndVADEngine:
                 self.silence_ms = 0.0
             else:
                 self._initial_wait_ms += chunk_duration_ms
-                if self._initial_wait_ms >= 2500.0:
+                if self._initial_wait_ms >= 6000.0:
                     # Timed out waiting for follow-up speech after bare wake chime
                     self.cancel_utterance()
+                    if self.on_listen_timeout is not None:
+                        try:
+                            res = self.on_listen_timeout()
+                            if inspect.iscoroutine(res) and self.loop is not None:
+                                asyncio.run_coroutine_threadsafe(res, self.loop)
+                        except Exception:  # noqa: BLE001
+                            pass
                     return self._last_wake_score
         elif prob < self.settings.VAD_SPEECH_THRESHOLD:
             self.silence_ms += chunk_duration_ms

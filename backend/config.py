@@ -73,7 +73,8 @@ class Settings(BaseSettings):
     VAD_SILENCE_DURATION_MS: int = Field(default=250, ge=100, le=10000)
     MAX_UTTERANCE_SECONDS: int = Field(default=25, ge=2, le=120)
 
-    # Faster-Whisper STT
+    # Speech-to-Text (auto | gemini | groq | local)
+    STT_PROVIDER: str = "auto"
     WHISPER_MODEL_SIZE: str = "deepdml/faster-whisper-large-v3-turbo-ct2"
     WHISPER_DEVICE: str = "cuda"
     WHISPER_COMPUTE_TYPE: str = "int8_float16"
@@ -124,6 +125,11 @@ class Settings(BaseSettings):
             "antigravity_run_command",
             "system_lock_screen",
             "system_run_command",
+            "system_close_app",
+            "system_install_software",
+            "files_apply_organization",
+            "code_install_dependencies",
+            "code_deploy_app",
         ]
     )
     CONFIRMATION_TIMEOUT_SECONDS: int = Field(default=120, ge=5, le=600)
@@ -215,6 +221,7 @@ class Settings(BaseSettings):
             "host": self.JARVIS_HOST,
             "port": self.JARVIS_PORT,
             "log_level": self.LOG_LEVEL,
+            "stt_provider": self.STT_PROVIDER,
             "whisper_model": self.WHISPER_MODEL_SIZE,
             "whisper_device": self.WHISPER_DEVICE,
             "whisper_compute_type": self.WHISPER_COMPUTE_TYPE,

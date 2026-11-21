@@ -1,12 +1,11 @@
 Terminal 1: backend
-cd C:\Users\fadij\Desktop\jarvis-assistant
+cd "C:\Users\Marti\OneDrive - University of East London\Desktop\jarvis-assistant"
 .\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8765
 
 Terminal 2: frontend
-cd C:\Users\fadij\Desktop\jarvis-assistant\hud-frontend
-npm run dev 
+cd "C:\Users\Marti\OneDrive - University of East London\Desktop\jarvis-assistant\hud-frontend"
+npm run dev
 
-or 
-
+or (if Rust/Cargo installed):
 $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
 npm run tauri dev

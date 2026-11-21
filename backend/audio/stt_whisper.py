@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import logging
 import os
 import site
 import sys
+import wave
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from backend.audio._ffmpeg import run_ffmpeg
-from backend.config import Settings
+from backend.config import Settings, is_secret_configured
+
+logger = logging.getLogger(__name__)
 
 
 def _register_cuda_dll_dirs() -> list[Path]:
@@ -97,8 +102,19 @@ def _is_hallucinated_segment(seg: Any, audio_rms: float) -> bool:
     return False
 
 
+def _pcm16_to_wav_bytes(pcm_int16: np.ndarray, sample_rate: int = 16000) -> bytes:
+    """Encode mono int16 PCM samples into an in-memory WAV container."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(int(sample_rate))
+        wf.writeframes(pcm_int16.tobytes())
+    return buf.getvalue()
+
+
 class BilingualWhisperSTT:
-    """Code-switched Egyptian Arabic + English transcriber running on CUDA INT8/FP16."""
+    """Code-switched Egyptian Arabic + English transcriber (local Whisper or fast free cloud STT)."""
 
     def __init__(
         self,
@@ -109,20 +125,109 @@ class BilingualWhisperSTT:
     ) -> None:
         self.settings = settings
         self.beam_size = settings.WHISPER_BEAM_SIZE
+        self._genai_client: Any | None = None
+        self.model: Any | None = None
 
         if model is not None:
+            self.provider = "local"
             self.model = model
-        else:
-            from faster_whisper import WhisperModel
+            return
 
-            self.model = WhisperModel(
-                settings.WHISPER_MODEL_SIZE,
-                device=settings.WHISPER_DEVICE,
-                compute_type=settings.WHISPER_COMPUTE_TYPE,
-                cpu_threads=4,
-                num_workers=1,
-                local_files_only=local_files_only,
-            )
+        configured = (getattr(settings, "STT_PROVIDER", "auto") or "auto").strip().lower()
+        if configured == "auto":
+            if settings.WHISPER_DEVICE.lower() == "cpu":
+                if is_secret_configured(settings.GROQ_API_KEY):
+                    configured = "groq"
+                elif is_secret_configured(settings.GEMINI_API_KEY):
+                    configured = "gemini"
+                else:
+                    configured = "local"
+            else:
+                configured = "local"
+
+        if configured == "gemini" and is_secret_configured(settings.GEMINI_API_KEY):
+            from google import genai
+
+            self.provider = "gemini"
+            self._genai_client = genai.Client(api_key=settings.GEMINI_API_KEY)
+            logger.info("BilingualWhisperSTT initialized using Gemini cloud STT (0 local RAM).")
+            return
+
+        if configured == "groq" and is_secret_configured(settings.GROQ_API_KEY):
+            self.provider = "groq"
+            logger.info("BilingualWhisperSTT initialized using Groq Whisper cloud STT (0 local RAM).")
+            return
+
+        from faster_whisper import WhisperModel
+
+        self.provider = "local"
+        self.model = WhisperModel(
+            settings.WHISPER_MODEL_SIZE,
+            device=settings.WHISPER_DEVICE,
+            compute_type=settings.WHISPER_COMPUTE_TYPE,
+            cpu_threads=4,
+            num_workers=1,
+            local_files_only=local_files_only,
+        )
+
+    def _transcribe_with_gemini(self, pcm: np.ndarray) -> dict[str, Any]:
+        from google.genai import types
+
+        wav_bytes = _pcm16_to_wav_bytes(pcm, self.settings.MIC_SAMPLE_RATE)
+        prompt = (
+            "Transcribe the spoken audio verbatim (English or Egyptian Arabic). "
+            "If the audio contains technical words like Jarvis, Antigravity, Chrome, RStudio, "
+            "or calculator, spell them accurately in English. "
+            "Output ONLY the transcribed text. If there is only silence, breathing, or background noise, "
+            "output NONE."
+        )
+        text = ""
+        for model_name in ("gemini-3.5-flash-lite", "gemini-3.5-flash"):
+            try:
+                resp = self._genai_client.models.generate_content(
+                    model=model_name,
+                    contents=[prompt, types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")],
+                )
+                text = (resp.text or "").strip()
+                break
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Gemini STT model '%s' failed: %s", model_name, exc)
+
+        if not text or text.upper() == "NONE" or text.lower() in _HALLUCINATION_EXACT:
+            text = ""
+        has_ar = contains_arabic_text(text)
+        return {
+            "text": text,
+            "detected_language": "ar" if has_ar else ("en" if text else None),
+            "language_probability": 0.95 if text else 0.0,
+            "contains_arabic": has_ar,
+        }
+
+    def _transcribe_with_groq(self, pcm: np.ndarray) -> dict[str, Any]:
+        import httpx
+
+        wav_bytes = _pcm16_to_wav_bytes(pcm, self.settings.MIC_SAMPLE_RATE)
+        url = f"{self.settings.GROQ_BASE_URL.rstrip('/')}/audio/transcriptions"
+        headers = {"Authorization": f"Bearer {self.settings.GROQ_API_KEY}"}
+        files = {"file": ("audio.wav", wav_bytes, "audio/wav")}
+        data = {"model": "whisper-large-v3-turbo", "prompt": BILINGUAL_INITIAL_PROMPT, "temperature": "0"}
+        text = ""
+        try:
+            with httpx.Client(timeout=12.0) as client:
+                resp = client.post(url, headers=headers, data=data, files=files)
+                resp.raise_for_status()
+                text = str(resp.json().get("text") or "").strip()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Groq cloud STT failed: %s", exc)
+        if text.lower() in _HALLUCINATION_EXACT:
+            text = ""
+        has_ar = contains_arabic_text(text)
+        return {
+            "text": text,
+            "detected_language": "ar" if has_ar else ("en" if text else None),
+            "language_probability": 0.96 if text else 0.0,
+            "contains_arabic": has_ar,
+        }
 
     def transcribe_pcm16(self, pcm_int16: np.ndarray) -> dict[str, Any]:
         """Transcribe 16 kHz mono int16 PCM audio into text and language metadata."""
@@ -144,6 +249,19 @@ class BilingualWhisperSTT:
         if 0.004 < peak < 0.65:
             gain = min(12.0, 0.65 / peak)
             audio_f32 = np.clip(audio_f32 * gain, -1.0, 1.0)
+
+        if self.provider in ("gemini", "groq"):
+            if audio_rms < 0.004:
+                return {
+                    "text": "",
+                    "detected_language": None,
+                    "language_probability": 0.0,
+                    "contains_arabic": False,
+                }
+            boosted_pcm = np.clip(audio_f32 * 32768.0, -32768.0, 32767.0).astype(np.int16)
+            if self.provider == "gemini":
+                return self._transcribe_with_gemini(boosted_pcm)
+            return self._transcribe_with_groq(boosted_pcm)
 
         segments, info = self.model.transcribe(
             audio_f32,
