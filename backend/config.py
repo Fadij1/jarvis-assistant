@@ -70,14 +70,15 @@ class Settings(BaseSettings):
     WAKE_WORD_MODEL: str = "hey_jarvis_v0.1"
     WAKE_WORD_THRESHOLD: float = Field(default=0.35, ge=0.0, le=1.0)
     VAD_SPEECH_THRESHOLD: float = Field(default=0.22, ge=0.0, le=1.0)
-    VAD_SILENCE_DURATION_MS: int = Field(default=250, ge=100, le=10000)
+    VAD_SILENCE_DURATION_MS: int = Field(default=500, ge=100, le=10000)
     MAX_UTTERANCE_SECONDS: int = Field(default=25, ge=2, le=120)
+    CONVERSATION_FOLLOWUP_TIMEOUT_SECONDS: float = Field(default=7.0, ge=0.0, le=120.0)
 
     # Faster-Whisper STT
     WHISPER_MODEL_SIZE: str = "deepdml/faster-whisper-large-v3-turbo-ct2"
     WHISPER_DEVICE: str = "cuda"
     WHISPER_COMPUTE_TYPE: str = "int8_float16"
-    WHISPER_BEAM_SIZE: int = Field(default=2, ge=1, le=10)
+    WHISPER_BEAM_SIZE: int = Field(default=3, ge=1, le=10)
 
     # TTS Output
     TTS_PRIMARY_PROVIDER: str = "edge-tts"
@@ -140,23 +141,49 @@ class Settings(BaseSettings):
     MEMORY_PERSIST_PATH: Path = REPO_ROOT / "backend" / "data" / "conversation_memory.json"
     MEMORY_DB_PATH: Path = REPO_ROOT / "backend" / "data" / "jarvis_memory.db"
 
-    # Google Antigravity IDE
-    ANTIGRAVITY_BIN_PATH: Path = Path("D:/Antigravity/bin/antigravity.cmd")
-    ANTIGRAVITY_LOG_DIR: Path = Path("C:/Users/fadij/AppData/Roaming/Antigravity/logs")
+    # Google Antigravity IDE & CLI (agy)
+    ANTIGRAVITY_BIN_PATH: Path = Path(
+        "C:/Users/fadij/AppData/Local/Programs/Antigravity IDE/bin/antigravity-ide.cmd"
+    )
+    ANTIGRAVITY_CLI_PATH: Path = Path("C:/Users/fadij/AppData/Local/agy/bin/agy.exe")
+    ANTIGRAVITY_LOG_DIR: Path = Path("C:/Users/fadij/AppData/Roaming/Antigravity IDE/logs")
+    ANTIGRAVITY_STATE_DB_PATH: Path = Path(
+        "C:/Users/fadij/AppData/Roaming/Antigravity IDE/User/globalStorage/state.vscdb"
+    )
+    ANTIGRAVITY_PROJECT_ROOTS: Annotated[list[Path], NoDecode] = Field(
+        default_factory=lambda: [
+            Path("C:/Users/fadij/Desktop/Projects"),
+            Path("C:/Users/fadij/Desktop/JarvisWorkspace"),
+            Path("C:/Users/fadij/Desktop"),
+        ]
+    )
+    ANTIGRAVITY_NEW_PROJECT_ROOT: Path = Path("C:/Users/fadij/Desktop/Projects")
+    ANTIGRAVITY_KNOWN_MODELS_PATH: Path = (
+        REPO_ROOT / "backend" / "data" / "antigravity_known_models.json"
+    )
+    ANTIGRAVITY_TASKS_PATH: Path = REPO_ROOT / "backend" / "data" / "antigravity_tasks.json"
+    ANTIGRAVITY_DEFAULT_GEMINI_MODELS: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: [
+            "Gemini 4 Argon",
+            "Gemini 4 Hydrogen",
+            "Gemini 4 Neon",
+            "Gemini 3.8 Flash",
+        ]
+    )
 
     @field_validator("LOG_LEVEL", mode="before")
     @classmethod
     def _normalize_log_level(cls, value: Any) -> str:
         return str(value or "INFO").strip().upper()
 
-    @field_validator("ALLOWLISTED_FOLDERS", mode="before")
+    @field_validator("ALLOWLISTED_FOLDERS", "ANTIGRAVITY_PROJECT_ROOTS", mode="before")
     @classmethod
     def _parse_allowlisted_folders(cls, value: Any) -> list[Path]:
         if isinstance(value, list) and all(isinstance(item, Path) for item in value):
             return [item.expanduser().resolve() for item in value]
         return [Path(item).expanduser().resolve() for item in _parse_string_list(value)]
 
-    @field_validator("HIGH_RISK_TOOLS", mode="before")
+    @field_validator("HIGH_RISK_TOOLS", "ANTIGRAVITY_DEFAULT_GEMINI_MODELS", mode="before")
     @classmethod
     def _parse_high_risk_tools(cls, value: Any) -> list[str]:
         return _parse_string_list(value)
@@ -169,7 +196,12 @@ class Settings(BaseSettings):
         "GOOGLE_CREDENTIALS_PATH",
         "GOOGLE_TOKEN_PATH",
         "ANTIGRAVITY_BIN_PATH",
+        "ANTIGRAVITY_CLI_PATH",
         "ANTIGRAVITY_LOG_DIR",
+        "ANTIGRAVITY_STATE_DB_PATH",
+        "ANTIGRAVITY_NEW_PROJECT_ROOT",
+        "ANTIGRAVITY_KNOWN_MODELS_PATH",
+        "ANTIGRAVITY_TASKS_PATH",
         mode="before",
     )
     @classmethod
@@ -215,6 +247,7 @@ class Settings(BaseSettings):
             "host": self.JARVIS_HOST,
             "port": self.JARVIS_PORT,
             "log_level": self.LOG_LEVEL,
+            "conversation_followup_timeout_seconds": self.CONVERSATION_FOLLOWUP_TIMEOUT_SECONDS,
             "whisper_model": self.WHISPER_MODEL_SIZE,
             "whisper_device": self.WHISPER_DEVICE,
             "whisper_compute_type": self.WHISPER_COMPUTE_TYPE,
@@ -234,6 +267,8 @@ class Settings(BaseSettings):
             "high_risk_tools": list(self.HIGH_RISK_TOOLS),
             "memory_db_path": str(self.MEMORY_DB_PATH),
             "antigravity_bin_path": str(self.ANTIGRAVITY_BIN_PATH),
+            "antigravity_cli_path": str(self.ANTIGRAVITY_CLI_PATH),
+            "antigravity_new_project_root": str(self.ANTIGRAVITY_NEW_PROJECT_ROOT),
         }
 
 

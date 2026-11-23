@@ -246,3 +246,95 @@ async def test_interrupt_during_thinking_by_wake_and_keyword() -> None:
     assert orch.state_machine.state == AssistantState.LISTENING
     await asyncio.gather(slow_task2, return_exceptions=True)
     fact_store.close()
+
+
+@pytest.mark.asyncio
+async def test_followup_conversation_window_and_timeout() -> None:
+    """First call requires 'Jarvis'; follow-ups within timeout work without 'Jarvis'; silence past timeout requires 'Jarvis' again."""
+    import time
+
+    prompts_seen: list[str] = []
+    transcripts = iter(
+        [
+            "random background chatter",
+            "Jarvis open Antigravity",
+            "All systems nominal, Sir.",  # self-echo of JARVIS's own reply -> ignored
+            "iOS Calculator",  # follow-up without 'Jarvis' within 7s -> accepted!
+            "make it dark mode",  # after 7s silence -> ignored!
+            "Jarvis make it dark mode",  # re-called with 'Jarvis' -> accepted!
+        ]
+    )
+
+    class _SeqSTT:
+        async def transcribe_pcm16_async(self, _pcm) -> dict:
+            return {"text": next(transcripts), "contains_arabic": False}
+
+    class _RecordingRouter:
+        async def process_turn(self, user_text: str, _stt_meta=None, **_kwargs) -> dict:
+            prompts_seen.append(user_text)
+            return {
+                "english_user_text": user_text,
+                "spoken_response": "All systems nominal, Sir.",
+                "hud_canvas": {"mode": "NONE"},
+                "backend_used": "GROQ",
+                "model_used": "qwen/qwen3.8-27b",
+                "tool_calls": [],
+            }
+
+    class _StubWakeEngine:
+        last_utterance_had_explicit_wake = False
+        last_utterance_started_at = 0.0
+
+        def set_speaking(self, _flag: bool) -> None:
+            pass
+
+        def trigger_manual_listen(self) -> None:
+            pass
+
+    settings = Settings(_env_file=None, CONVERSATION_FOLLOWUP_TIMEOUT_SECONDS=7.0)
+    fact_store = PersistentMemoryStore()
+    wake = _StubWakeEngine()
+    orch = JarvisOrchestrator(
+        settings=settings,
+        memory=ConversationMemory(store=fact_store),
+        fact_store=fact_store,
+        stt=_SeqSTT(),
+        wake_engine=wake,  # type: ignore[arg-type]
+        tts=_FakeTTS(),  # type: ignore[arg-type]
+        router=_RecordingRouter(),  # type: ignore[arg-type]
+        mcp_pool=_FakeMCPPool(),
+        enable_audio=False,
+        enable_gpu_stt=False,
+        enable_vram_monitor=False,
+    )
+    pcm = np.zeros(1600, dtype=np.int16)
+
+    # 1. Cold start: no 'Jarvis' -> ignored
+    await orch.handle_utterance_ready(pcm)
+    assert prompts_seen == []
+
+    # 2. First call with 'Jarvis' -> accepted and arms 7s follow-up window
+    await orch.handle_utterance_ready(pcm)
+    assert prompts_seen == ["open Antigravity"]
+    assert orch._is_followup_window_active() is True
+
+    # 3. Speaker self-echo matching JARVIS's just-spoken reply -> ignored
+    await orch.handle_utterance_ready(pcm)
+    assert prompts_seen == ["open Antigravity"]
+
+    # 4. Follow-up within 7 seconds WITHOUT saying 'Jarvis' -> accepted!
+    wake.last_utterance_started_at = time.monotonic()
+    await orch.handle_utterance_ready(pcm)
+    assert prompts_seen == ["open Antigravity", "iOS Calculator"]
+
+    # 5. Simulate > 7 seconds of silence -> follow-up without 'Jarvis' is ignored!
+    orch._conversation_expires_at = time.monotonic() - 1.0
+    wake.last_utterance_started_at = time.monotonic()
+    await orch.handle_utterance_ready(pcm)
+    assert prompts_seen == ["open Antigravity", "iOS Calculator"]
+
+    # 6. Calling 'Jarvis' again wakes conversation back up
+    wake.last_utterance_started_at = time.monotonic()
+    await orch.handle_utterance_ready(pcm)
+    assert prompts_seen == ["open Antigravity", "iOS Calculator", "make it dark mode"]
+    fact_store.close()

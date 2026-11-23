@@ -68,11 +68,43 @@ export interface ToolStatusPayload {
 }
 
 export interface AntigravityReportPayload {
+  task_id?: string;
   workspace?: string;
   task_title?: string;
+  model?: string;
+  effort?: string;
   summary: string;
+  changed_files?: string[];
   files_modified?: string[];
+  next_steps?: string | null;
   status?: string;
+}
+
+export interface AntigravityTaskItem {
+  task_id: string;
+  title: string;
+  prompt?: string;
+  status: "RUNNING" | "COMPLETED" | "ERROR" | string;
+  model?: string;
+  effort?: string;
+  summary?: string;
+  changed_files?: string[];
+  started_at?: number;
+  completed_at?: number | null;
+  duration_seconds?: number | null;
+}
+
+export interface AntigravitySessionPayload {
+  active: boolean;
+  project_name: string;
+  workspace_path?: string;
+  model?: string;
+  model_id?: string;
+  effort?: string;
+  conversation_id?: string;
+  started_at?: number;
+  updated_at?: number;
+  tasks: AntigravityTaskItem[];
 }
 
 const DEFAULT_WS_URL =
@@ -100,6 +132,11 @@ export function useJarvisSocket(audioAnalyzer?: AudioAnalyzerController) {
   const [toolStatus, setToolStatus] = useState<ToolStatusPayload | null>(null);
   const [systemMetrics, setSystemMetrics] = useState<SystemMetricsPayload | null>(null);
   const [antigravityReport, setAntigravityReport] = useState<AntigravityReportPayload | null>(null);
+  const [antigravitySession, setAntigravitySession] = useState<AntigravitySessionPayload | null>(null);
+  const [followupTimeoutSec, setFollowupTimeoutSec] = useState<number>(0);
+  const [followupRemainingSec, setFollowupRemainingSec] = useState<number>(0);
+  const followupDeadlineRef = useRef<number>(0);
+  const prevIsPlayingRef = useRef<boolean>(false);
 
   const sendAction = useCallback((action: string, payload: Record<string, unknown> = {}) => {
     const ws = wsRef.current;
@@ -154,6 +191,12 @@ export function useJarvisSocket(audioAnalyzer?: AudioAnalyzerController) {
     setWordBoundaries([]);
   }, [sendAction]);
 
+  const closeAntigravitySession = useCallback(() => {
+    sendAction("CLOSE_ANTIGRAVITY_SESSION");
+    setAntigravitySession(null);
+    setAntigravityReport(null);
+  }, [sendAction]);
+
   useEffect(() => {
     let unmounted = false;
     let retryDelayMs = 1500;
@@ -192,6 +235,17 @@ export function useJarvisSocket(audioAnalyzer?: AudioAnalyzerController) {
                 }
                 if (payload.vram && typeof payload.vram === "object") {
                   setSystemMetrics(payload.vram as SystemMetricsPayload);
+                }
+                if (envState === "LISTENING" || envState === "THINKING" || envState === "SPEAKING") {
+                  followupDeadlineRef.current = 0;
+                  setFollowupRemainingSec(0);
+                }
+                if (envState === "IDLE" && typeof payload.followup_timeout_sec === "number" && payload.followup_timeout_sec > 0) {
+                  setFollowupTimeoutSec(payload.followup_timeout_sec);
+                  if (!audioRef.current?.isPlaying) {
+                    followupDeadlineRef.current = Date.now() + payload.followup_timeout_sec * 1000;
+                    setFollowupRemainingSec(Math.ceil(payload.followup_timeout_sec));
+                  }
                 }
                 if (envState === "LISTENING" || envState === "THINKING") {
                   setWordBoundaries([]);
@@ -277,6 +331,19 @@ export function useJarvisSocket(audioAnalyzer?: AudioAnalyzerController) {
                 setAntigravityReport(payload as unknown as AntigravityReportPayload);
                 break;
               }
+              case "ANTIGRAVITY_SESSION": {
+                const sess = payload as unknown as AntigravitySessionPayload;
+                if (sess && sess.active) {
+                  setAntigravitySession({
+                    ...sess,
+                    tasks: Array.isArray(sess.tasks) ? sess.tasks : [],
+                  });
+                } else {
+                  setAntigravitySession(null);
+                  setAntigravityReport(null);
+                }
+                break;
+              }
               default:
                 break;
             }
@@ -312,6 +379,37 @@ export function useJarvisSocket(audioAnalyzer?: AudioAnalyzerController) {
     };
   }, []);
 
+  // Notify backend & start exact follow-up silence countdown right when browser TTS audio ends
+  const isAudioPlaying = Boolean(audioAnalyzer?.isPlaying);
+  useEffect(() => {
+    const wasPlaying = prevIsPlayingRef.current;
+    prevIsPlayingRef.current = isAudioPlaying;
+    if (wasPlaying && !isAudioPlaying) {
+      sendAction("TTS_PLAYBACK_ENDED");
+      if (state === "IDLE" && followupTimeoutSec > 0) {
+        followupDeadlineRef.current = Date.now() + followupTimeoutSec * 1000;
+        setFollowupRemainingSec(Math.ceil(followupTimeoutSec));
+      }
+    }
+  }, [isAudioPlaying, state, followupTimeoutSec, sendAction]);
+
+  // Smooth countdown timer for active follow-up conversation window
+  useEffect(() => {
+    if (followupRemainingSec <= 0 || state !== "IDLE") {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      const remMs = followupDeadlineRef.current - Date.now();
+      if (remMs <= 0) {
+        followupDeadlineRef.current = 0;
+        setFollowupRemainingSec(0);
+      } else {
+        setFollowupRemainingSec(Math.ceil(remMs / 1000));
+      }
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [followupRemainingSec, state]);
+
   // Listen for Tauri global shortcut custom window events when hosted inside Tauri v2
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -339,7 +437,10 @@ export function useJarvisSocket(audioAnalyzer?: AudioAnalyzerController) {
     toolStatus,
     systemMetrics,
     antigravityReport,
+    antigravitySession,
+    followupRemainingSec,
     dismissAntigravityReport: () => setAntigravityReport(null),
+    closeAntigravitySession,
     triggerListen,
     sendTextPrompt,
     sendConfirmation,

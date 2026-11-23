@@ -187,7 +187,7 @@ async def test_mcp_client_pool_discovery_filesystem_and_system_tools() -> None:
 
         # 8. Simulate stdio child crash and verify automatic reconnect recovery
         sys_handle = pool._servers["laptop-system"]
-        await sys_handle.stack.aclose()
+        await sys_handle.close()
         recovered_stats = await pool.call_tool("system_get_stats", {"top_processes": 2})
         assert recovered_stats["status"] == "SUCCESS"
         assert "ram" in recovered_stats["result"]

@@ -81,6 +81,7 @@ class WakeWordAndVADEngine:
         self._awaiting_initial_speech = False
         self._initial_wait_ms = 0.0
         self.last_utterance_had_explicit_wake = False
+        self.last_utterance_started_at = 0.0
         self._agc_gain = 1.0
 
     def _normalize_chunk(self, pcm: np.ndarray) -> np.ndarray:
@@ -151,18 +152,22 @@ class WakeWordAndVADEngine:
         return float(self.vad.predict(pcm_int16, frame_size=frame_size))
 
     def process_pcm16_chunk(self, pcm_int16: np.ndarray, vad_prob: float | None = None) -> float:
-        """Process one 16 kHz mono int16 chunk through wake-word and VAD segmentation."""
+        """Process one 16 kHz mono int16 chunk through wake-word and VAD segmentation.
+
+        Uses AGC-boosted audio only for VAD/wake-word detection while keeping clean un-pumped
+        raw PCM in the utterance buffer so Whisper STT receives distortion-free consonants.
+        """
         raw_pcm = np.asarray(pcm_int16, dtype=np.int16).reshape(-1)
         if raw_pcm.size == 0:
             return 0.0
-        pcm = self._normalize_chunk(raw_pcm)
+        detect_pcm = self._normalize_chunk(raw_pcm)
 
-        prob = self.predict_vad_prob(pcm) if vad_prob is None else float(vad_prob)
+        prob = self.predict_vad_prob(detect_pcm) if vad_prob is None else float(vad_prob)
 
         if not self.is_capturing_utterance:
-            self.preroll_buffer.append(pcm.copy())
+            self.preroll_buffer.append(raw_pcm.copy())
             self._recent_vad_probs.append(prob)
-            raw_prediction = self.oww.predict(pcm)
+            raw_prediction = self.oww.predict(detect_pcm)
             prediction = raw_prediction[0] if isinstance(raw_prediction, tuple) else raw_prediction
             score = float(prediction.get(self.settings.WAKE_WORD_MODEL, 0.0))
             self._last_wake_score = score
@@ -172,6 +177,7 @@ class WakeWordAndVADEngine:
             if score >= self.effective_wake_threshold and recent_speech_vad >= vad_gate:
                 self.is_capturing_utterance = True
                 self.last_utterance_had_explicit_wake = True
+                self.last_utterance_started_at = time.monotonic()
                 self._speech_onset_frames = 0
                 self.silence_ms = 0.0
                 self.active_utterance = list(self.preroll_buffer)
@@ -192,6 +198,7 @@ class WakeWordAndVADEngine:
                 if self._speech_onset_frames >= 2:
                     self.is_capturing_utterance = True
                     self.last_utterance_had_explicit_wake = False
+                    self.last_utterance_started_at = time.monotonic()
                     self._speech_onset_frames = 0
                     self.silence_ms = 0.0
                     self.active_utterance = list(self.preroll_buffer)
@@ -199,11 +206,12 @@ class WakeWordAndVADEngine:
                     self.oww.reset()
             return score
 
-        self.active_utterance.append(pcm.copy())
-        chunk_duration_ms = (len(pcm) / self.settings.MIC_SAMPLE_RATE) * 1000.0
+        self.active_utterance.append(raw_pcm.copy())
+        chunk_duration_ms = (len(raw_pcm) / self.settings.MIC_SAMPLE_RATE) * 1000.0
         if self._awaiting_initial_speech:
             if prob >= self.settings.VAD_SPEECH_THRESHOLD:
                 self._awaiting_initial_speech = False
+                self.last_utterance_started_at = time.monotonic()
                 self.silence_ms = 0.0
             else:
                 self._initial_wait_ms += chunk_duration_ms

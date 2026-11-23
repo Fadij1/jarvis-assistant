@@ -40,6 +40,7 @@ class EventType(str, Enum):
     TOOL_STATUS = "TOOL_STATUS"
     SYSTEM_METRICS = "SYSTEM_METRICS"
     ANTIGRAVITY_REPORT = "ANTIGRAVITY_REPORT"
+    ANTIGRAVITY_SESSION = "ANTIGRAVITY_SESSION"
 
 
 class InvalidStateTransitionError(ValueError):

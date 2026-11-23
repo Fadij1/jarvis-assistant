@@ -7,6 +7,7 @@ import {
   Cpu,
   Eye,
   Layers,
+  ListChecks,
   MessageSquare,
   Mic,
   MicOff,
@@ -26,6 +27,7 @@ import { useJarvisSocket, type AssistantState } from "@/hooks/useJarvisSocket";
 import { LiveCaptions } from "@/components/LiveCaptions";
 import { VisualCanvas } from "@/components/VisualCanvas";
 import { SafetyModal } from "@/components/SafetyModal";
+import { AntigravityTaskPanel } from "@/components/AntigravityTaskPanel";
 
 const ParticleCore3D = dynamic(
   () => import("@/components/ParticleCore3D").then((m) => m.ParticleCore3D),
@@ -79,6 +81,18 @@ export default function HudPage() {
   const vramUsed = metrics?.used_mb ?? 0;
   const vramTotal = metrics?.total_mb ?? 8192;
   const vramPct = vramTotal > 0 ? Math.min(100, Math.round((vramUsed / vramTotal) * 100)) : 0;
+
+  const activeSession = jarvis.antigravitySession?.active ? jarvis.antigravitySession : null;
+  const sessionTasks = activeSession?.tasks ?? [];
+  const sessionDoneCount = sessionTasks.filter(
+    (t) => String(t.status || "").toUpperCase() === "COMPLETED"
+  ).length;
+  const sessionRunningCount = sessionTasks.filter(
+    (t) => String(t.status || "").toUpperCase() === "RUNNING"
+  ).length;
+  const showReportToast =
+    Boolean(jarvis.antigravityReport) &&
+    !(activeSession && jarvis.antigravityReport?.status === "DISPATCHED");
 
   return (
     <main
@@ -139,12 +153,34 @@ export default function HudPage() {
         <div className="flex items-center gap-2.5">
           <div
             className={`flex items-center gap-2 rounded-full border px-4 py-1.5 font-mono text-xs font-semibold tracking-widest uppercase backdrop-blur-xl transition-all duration-300 ${
-              STATE_BADGE_STYLES[jarvis.state]
+              jarvis.state === "IDLE" && jarvis.followupRemainingSec > 0
+                ? "border-hud-cyan/70 bg-hud-cyan/20 text-cyan-100 shadow-hud-cyan"
+                : STATE_BADGE_STYLES[jarvis.state]
             }`}
           >
             <Radio className="h-3.5 w-3.5 animate-pulse" />
-            <span>{jarvis.state.replace(/_/g, " ")}</span>
+            <span>
+              {jarvis.state === "IDLE" && jarvis.followupRemainingSec > 0
+                ? `CONVERSING • ${jarvis.followupRemainingSec}s`
+                : jarvis.state.replace(/_/g, " ")}
+            </span>
           </div>
+
+          {activeSession && (
+            <div
+              className={`flex items-center gap-2 rounded-full border px-3.5 py-1.5 font-mono text-[11px] backdrop-blur-xl transition-all duration-300 ${
+                sessionRunningCount > 0
+                  ? "border-hud-amber/55 bg-[#1a1204]/85 text-amber-200 shadow-hud-amber"
+                  : "border-hud-cyan/45 bg-[#041422]/85 text-cyan-200 shadow-hud-cyan"
+              }`}
+            >
+              <ListChecks className="h-3.5 w-3.5 text-hud-cyan" />
+              <span className="max-w-[140px] truncate">{activeSession.project_name}</span>
+              <span className="rounded bg-white/10 px-1.5 py-0.2 text-[10px] text-white">
+                {sessionDoneCount}/{sessionTasks.length}
+              </span>
+            </div>
+          )}
 
           {jarvis.toolStatus?.tool && (
             <div className="flex items-center gap-2 rounded-full border border-hud-emerald/40 bg-[#041814]/85 px-3.5 py-1.5 font-mono text-[11px] text-emerald-200 backdrop-blur-xl">
@@ -205,21 +241,63 @@ export default function HudPage() {
       </header>
 
       {/* Antigravity IDE Task Report Toast Banner */}
-      {jarvis.antigravityReport && (
-        <div className="pointer-events-auto relative z-30 mx-auto mt-3 w-full max-w-xl px-4">
-          <div className="flex items-start justify-between gap-3 rounded-2xl border border-hud-emerald/50 bg-[#041814]/90 p-4 backdrop-blur-xl shadow-hud-emerald">
-            <div>
-              <span className="block font-mono text-[10px] uppercase tracking-widest text-hud-emerald">
-                ANTIGRAVITY IDE REPORT // {jarvis.antigravityReport.status || "COMPLETED"}
-              </span>
+      {showReportToast && jarvis.antigravityReport && (
+        <div className="pointer-events-auto relative z-30 mx-auto mt-3 w-full max-w-2xl px-4">
+          <div
+            className={`flex items-start justify-between gap-3 rounded-2xl border p-4 backdrop-blur-xl transition-all ${
+              jarvis.antigravityReport.status === "DISPATCHED"
+                ? "border-hud-amber/60 bg-[#1a1204]/90 shadow-hud-amber"
+                : "border-hud-emerald/50 bg-[#041814]/90 shadow-hud-emerald"
+            }`}
+          >
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className={`font-mono text-[10px] uppercase tracking-widest ${
+                    jarvis.antigravityReport.status === "DISPATCHED"
+                      ? "text-hud-amber animate-pulse"
+                      : "text-hud-emerald"
+                  }`}
+                >
+                  ANTIGRAVITY // {jarvis.antigravityReport.status || "COMPLETED"}
+                </span>
+                {jarvis.antigravityReport.workspace && (
+                  <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] text-cyan-200">
+                    {jarvis.antigravityReport.workspace}
+                  </span>
+                )}
+                {jarvis.antigravityReport.model && (
+                  <span className="rounded bg-hud-cyan/15 px-1.5 py-0.5 font-mono text-[10px] text-hud-cyan">
+                    {jarvis.antigravityReport.model}
+                    {jarvis.antigravityReport.effort
+                      ? ` (${jarvis.antigravityReport.effort})`
+                      : ""}
+                  </span>
+                )}
+              </div>
               {jarvis.antigravityReport.task_title && (
-                <h4 className="mt-0.5 text-xs font-semibold text-white">
+                <h4 className="mt-1 text-xs font-semibold text-white truncate">
                   {jarvis.antigravityReport.task_title}
                 </h4>
               )}
-              <p className="mt-1 text-xs text-slate-200 leading-relaxed">
+              <p className="mt-1 text-xs text-slate-200 leading-relaxed line-clamp-4">
                 {jarvis.antigravityReport.summary}
               </p>
+              {((jarvis.antigravityReport.changed_files &&
+                jarvis.antigravityReport.changed_files.length > 0) ||
+                (jarvis.antigravityReport.files_modified &&
+                  jarvis.antigravityReport.files_modified.length > 0)) && (
+                <p className="mt-1.5 font-mono text-[10px] text-emerald-300/90 truncate">
+                  Files:{" "}
+                  {(
+                    jarvis.antigravityReport.changed_files ||
+                    jarvis.antigravityReport.files_modified ||
+                    []
+                  )
+                    .slice(0, 6)
+                    .join(", ")}
+                </p>
+              )}
             </div>
             <button
               type="button"
@@ -232,13 +310,21 @@ export default function HudPage() {
         </div>
       )}
 
-      {/* Middle Area: Right-Hand Holographic Visual Canvas Drawer */}
-      <div className="pointer-events-none relative z-20 flex flex-1 items-center justify-end px-6 overflow-hidden">
-        <VisualCanvas
-          canvas={jarvis.visualCanvas}
-          open={jarvis.canvasOpen}
-          onClose={() => jarvis.setCanvasOpen(false)}
-        />
+      {/* Middle Area: Dynamic Left Antigravity Checklist Partition & Right Visual Canvas Drawer */}
+      <div className="pointer-events-none relative z-20 flex flex-1 items-center justify-between gap-4 px-6 overflow-hidden">
+        <div className="flex items-center">
+          <AntigravityTaskPanel
+            session={jarvis.antigravitySession}
+            onCloseSession={jarvis.closeAntigravitySession}
+          />
+        </div>
+        <div className="flex items-center justify-end">
+          <VisualCanvas
+            canvas={jarvis.visualCanvas}
+            open={jarvis.canvasOpen}
+            onClose={() => jarvis.setCanvasOpen(false)}
+          />
+        </div>
       </div>
 
       {/* Bottom Area: Live Synchronized Captions, Quiet Text Prompt & Control Dock */}

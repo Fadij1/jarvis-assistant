@@ -213,18 +213,17 @@ Target Platform: **Windows 11** | **NVIDIA GeForce RTX 4060 Laptop GPU (8.0 GB V
 ## Phase 4 — Google Antigravity IDE Delegation Loop & Windows 11 Autostart
 
 ### 4.1 Google Antigravity IDE Bridge & Summary Loop (`antigravity_mcp.py`)
-- [ ] Implement `FastMCP("antigravity-ide")` in `backend/mcp_client/custom_servers/antigravity_mcp.py`:
-  - [ ] Load `ANTIGRAVITY_BIN_PATH` (`D:/Antigravity/bin/antigravity.cmd`), `ANTIGRAVITY_LOG_DIR`, and `ALLOWED_PROJECTS_ROOT`
-  - [ ] `@mcp.tool() antigravity_open_workspace(project_name_or_rel_path)` with strict path canonicalization check
-  - [ ] `@mcp.tool() antigravity_dispatch_task(workspace_rel_path, prompt, mode="agent")`:
-    - [ ] Invoke `antigravity.cmd chat -m agent -r "<prompt + instruction to write structured summary to .jarvis_summary.json / POST /api/antigravity/report>"` with `cwd=target_workspace`
-    - [ ] Track dispatched task ID, timestamp, and workspace state (`DISPATCHED` → `COMPLETED`)
-  - [ ] `@mcp.tool() antigravity_get_task_summary(workspace_rel_path)`:
-    - [ ] Read `.jarvis_summary.json` (status, summary, changed files, test results, next steps) and optionally tail latest Antigravity logs so JARVIS can report Antigravity's outcome aloud to you
-  - [ ] `@mcp.tool() antigravity_read_recent_logs(max_lines=80)`
-  - [ ] `@mcp.tool() antigravity_run_command(...)` strictly gated in `HIGH_RISK_TOOLS`
-- [ ] Align Antigravity IDE's MCP config (`C:\Users\fadij\.gemini\antigravity\mcp_config.json`) with [`mcp_servers.json`](./mcp_servers.json) where appropriate
-- [ ] **Phase 4.1 Verification:** Speak `"Jarvis, open my project in Antigravity, ask it to inspect/build X, and give me the summary when it's done"` → verify Antigravity executes prompt and JARVIS reports the summary back aloud
+- [x] Install Antigravity CLI (`agy.exe` `1.5.12` at `C:\Users\fadij\AppData\Local\agy\bin\agy.exe`) and implement `FastMCP("antigravity-ide")` in `backend/mcp_client/custom_servers/antigravity_mcp.py`:
+  - [x] Load `ANTIGRAVITY_BIN_PATH`, `ANTIGRAVITY_CLI_PATH`, `ANTIGRAVITY_LOG_DIR`, `ANTIGRAVITY_STATE_DB_PATH`, `ANTIGRAVITY_PROJECT_ROOTS`, and `ANTIGRAVITY_NEW_PROJECT_ROOT` (`C:/Users/fadij/Desktop/Projects`)
+  - [x] `@mcp.tool() antigravity_list_models()` discovering live **Gemini-only** models (`Gemini 4 Argon`, `Gemini 4 Hydrogen`, `Gemini 4 Neon`, `Gemini 3.8 Flash`, excluding Claude/GPT) and flagging any newly introduced Gemini models (`new_models_detected`)
+  - [x] `@mcp.tool() antigravity_list_projects()` & `@mcp.tool() antigravity_create_project()` & `@mcp.tool() antigravity_open_workspace()` with strict canonical path allowlisting
+  - [x] `@mcp.tool() antigravity_dispatch_task(workspace_path, prompt, model, effort)`:
+    - [x] Strictly enforces explicit Gemini `model` + `effort` (`low` / `medium` / `high`) via `NEEDS_SELECTION` gate
+    - [x] Executes `agy.exe --model <id> --effort <effort> --mode auto --output-format json -p "<prompt>"` in background, writes `.jarvis_summary.json`, and posts to `POST /api/antigravity/report`
+    - [x] Tracks dispatched task ID, timestamp, model, effort, and workspace state (`DISPATCHED` → `COMPLETED`)
+  - [x] `@mcp.tool() antigravity_get_task_summary()`, `antigravity_read_recent_logs()`, and gated `antigravity_run_command()`
+  - [x] Talkative assistant progress narration (`_narrate_progress`), LLM conclusion summarization (`summarize_antigravity_report`), interruption-safe pending summary queue (`_pending_antigravity_reports`), and HUD `DISPATCHED`/`COMPLETED` banner
+- [ ] **Phase 4.1 Verification:** Live voice test — speak `"Jarvis, list my projects in Antigravity"`, pick/create a project + Gemini model & effort, and hear J.A.R.V.I.S. narrate opening Antigravity, sending the prompt, and reading the final summary aloud
 
 ### 4.2 Production Packaging, Launcher & Windows 11 Autostart
 - [ ] Build production Tauri HUD executable (`npm run tauri build` → `hud-frontend/src-tauri/target/release/jarvis-hud.exe`)

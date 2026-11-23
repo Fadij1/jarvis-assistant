@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import json
 import logging
 import queue
 import re
 import threading
+import time
 from contextlib import asynccontextmanager
 from typing import Any
 from urllib.parse import urlparse
@@ -58,14 +60,32 @@ class MuteRequest(BaseModel):
 
 
 class AntigravityReportRequest(BaseModel):
-    """Completion report sent by Google Antigravity IDE upon finishing a delegated task."""
+    """Completion report sent by Google Antigravity IDE/CLI upon finishing a delegated task."""
 
     task_id: str | None = None
+    task_title: str = ""
     workspace: str = ""
+    model: str = ""
+    effort: str = ""
     status: str = "COMPLETED"
     summary: str
     changed_files: list[str] = Field(default_factory=list)
     next_steps: str | None = None
+
+
+class AntigravitySessionUpdateRequest(BaseModel):
+    """Silent Antigravity active session & task checklist update for the HUD partition."""
+
+    active: bool = False
+    project_name: str = ""
+    workspace_path: str = ""
+    model: str = ""
+    model_id: str = ""
+    effort: str = ""
+    conversation_id: str = ""
+    started_at: float = 0.0
+    updated_at: float = 0.0
+    tasks: list[dict[str, Any]] = Field(default_factory=list)
 
 
 def _is_allowed_ws_origin(origin: str | None) -> bool:
@@ -143,6 +163,10 @@ class JarvisOrchestrator:
         self._stt_lock = asyncio.Lock()
         self._turn_generation = 0
         self._active_turn_task: asyncio.Task[Any] | None = None
+        self._conversation_expires_at: float = 0.0
+        self._last_spoken_text: str = ""
+        self._last_spoken_until: float = 0.0
+        self._pending_antigravity_reports: collections.deque[AntigravityReportRequest] = collections.deque()
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._mcp_ready = False
@@ -401,12 +425,55 @@ class JarvisOrchestrator:
         except Exception:  # noqa: BLE001
             pass
 
+    def _arm_followup_window(self, extra_playback_sec: float = 0.0) -> float:
+        """Keep conversation active without requiring 'Jarvis' for CONVERSATION_FOLLOWUP_TIMEOUT_SECONDS."""
+        timeout = float(self.settings.CONVERSATION_FOLLOWUP_TIMEOUT_SECONDS)
+        if timeout > 0.0:
+            self._conversation_expires_at = time.monotonic() + max(0.0, extra_playback_sec) + timeout
+        else:
+            self._conversation_expires_at = 0.0
+        return timeout
+
+    def _disarm_followup_window(self) -> None:
+        """Require calling 'Jarvis' again on the next voice utterance."""
+        self._conversation_expires_at = 0.0
+
+    def _is_followup_window_active(self, speech_started_at: float | None = None) -> bool:
+        """Return True if the user began speaking within the active post-reply silence window."""
+        if self._conversation_expires_at <= 0.0:
+            return False
+        ref_time = speech_started_at if speech_started_at is not None else time.monotonic()
+        return ref_time <= self._conversation_expires_at
+
+    def _is_self_echo(self, transcript: str) -> bool:
+        """Guard against laptop speaker playback of JARVIS's own voice triggering a follow-up turn."""
+        if not self._last_spoken_text or time.monotonic() > self._last_spoken_until:
+            return False
+        cand_tokens = re.findall(r"[a-z0-9\u0600-\u06FF]+", transcript.lower())
+        if len(cand_tokens) < 3:
+            return False
+        spoken_tokens = set(re.findall(r"[a-z0-9\u0600-\u06FF]+", self._last_spoken_text.lower()))
+        if not spoken_tokens:
+            return False
+        overlap = sum(1 for tok in cand_tokens if tok in spoken_tokens) / len(cand_tokens)
+        return overlap >= 0.65
+
     async def handle_utterance_ready(self, pcm_int16: np.ndarray) -> None:
-        """Transcribe completed speech utterance, support keyword barge-in during THINKING/SPEAKING, and speak reply."""
+        """Transcribe completed speech utterance, support follow-up window & keyword barge-in, and speak reply."""
         if self.stt is None:
             raise RuntimeError("BilingualWhisperSTT is not initialized.")
 
         explicit_wake = getattr(self.wake_engine, "last_utterance_had_explicit_wake", True)
+        wake_started = float(getattr(self.wake_engine, "last_utterance_started_at", 0.0) or 0.0)
+        if self.wake_engine is not None and hasattr(self.wake_engine, "last_utterance_started_at"):
+            self.wake_engine.last_utterance_started_at = 0.0
+        if wake_started > 0.0:
+            speech_started_at = wake_started
+        else:
+            utterance_dur = len(pcm_int16) / max(1, int(self.settings.MIC_SAMPLE_RATE))
+            speech_started_at = time.monotonic() - min(
+                utterance_dur, float(self.settings.MAX_UTTERANCE_SECONDS)
+            )
         precomputed_stt: dict[str, Any] | None = None
 
         # Check whether this utterance interrupts an in-flight THINKING/EXECUTING/SPEAKING turn.
@@ -463,26 +530,36 @@ class JarvisOrchestrator:
 
                 if not explicit_wake:
                     has_wake, remainder = extract_command_after_wake(user_text)
-                    if not has_wake:
-                        logger.debug("Ignored non-Jarvis speech: %r", user_text)
+                    followup_active = self._is_followup_window_active(speech_started_at)
+                    if has_wake:
+                        logger.info("Keyword wake detected ('Jarvis'): %r", user_text)
+                        if not remainder:
+                            self._arm_followup_window()
+                            if self.state_machine.state == AssistantState.IDLE:
+                                await self.state_machine.transition_to(
+                                    AssistantState.LISTENING, {"wake_keyword": "jarvis"}
+                                )
+                            else:
+                                await self.state_machine.transition_to(
+                                    AssistantState.LISTENING, {"wake_keyword": "jarvis", "barge_in": True}, force=True
+                                )
+                            if not self.ws_clients:
+                                self._spawn_task(self._play_wake_chime())
+                            if self.wake_engine is not None:
+                                self.wake_engine.trigger_manual_listen()
+                            return
+                        user_text = remainder
+                        stt_meta = {**stt_meta, "text": user_text}
+                    elif followup_active:
+                        if self._is_self_echo(user_text):
+                            logger.debug("Ignored speaker echo during follow-up window: %r", user_text)
+                            return
+                        logger.info("Follow-up conversation utterance accepted without wake word: %r", user_text)
+                    else:
+                        self._disarm_followup_window()
+                        logger.debug("Ignored non-Jarvis speech (follow-up window expired): %r", user_text)
                         return
-                    logger.info("Keyword wake detected ('Jarvis'): %r", user_text)
-                    if not remainder:
-                        if self.state_machine.state == AssistantState.IDLE:
-                            await self.state_machine.transition_to(
-                                AssistantState.LISTENING, {"wake_keyword": "jarvis"}
-                            )
-                        else:
-                            await self.state_machine.transition_to(
-                                AssistantState.LISTENING, {"wake_keyword": "jarvis", "barge_in": True}, force=True
-                            )
-                        if not self.ws_clients:
-                            self._spawn_task(self._play_wake_chime())
-                        if self.wake_engine is not None:
-                            self.wake_engine.trigger_manual_listen()
-                        return
-                    user_text = remainder
-                    stt_meta = {**stt_meta, "text": user_text}
+
                     if self.state_machine.state in (AssistantState.IDLE, AssistantState.LISTENING):
                         await self.state_machine.transition_to(AssistantState.THINKING, {"source": "voice"})
                     else:
@@ -501,6 +578,7 @@ class JarvisOrchestrator:
                     source="voice",
                     ws_broadcast_fn=self.emit_ws_event,
                     telegram_notify_fn=self._notify_telegram_confirm,
+                    progress_narrate_fn=self._narrate_progress,
                 )
                 if my_gen != self._turn_generation:
                     return
@@ -556,6 +634,7 @@ class JarvisOrchestrator:
                     source=source,
                     ws_broadcast_fn=self.emit_ws_event,
                     telegram_notify_fn=self._notify_telegram_confirm,
+                    progress_narrate_fn=self._narrate_progress,
                 )
                 if my_gen != self._turn_generation:
                     return turn_res
@@ -573,9 +652,40 @@ class JarvisOrchestrator:
                 if self._active_turn_task is asyncio.current_task():
                     self._active_turn_task = None
 
+    async def _narrate_progress(self, cue_text: str) -> None:
+        """Speak a brief, interruptible status update mid-turn for major workflows like Antigravity."""
+        clean = cue_text.strip()
+        if not clean:
+            return
+        await self.state_machine.transition_to(
+            AssistantState.SPEAKING,
+            {"text": clean, "spoken_response": clean, "progress_cue": True},
+            force=True,
+        )
+        if self.wake_engine is not None:
+            self.wake_engine.set_speaking(True)
+        try:
+            async with self._ws_lock:
+                play_locally = len(self.ws_clients) == 0
+            logger.info("Progress narration (%s): %s", "local+ws" if play_locally else "ws", clean)
+            await self.tts.stream_to_hud(
+                clean,
+                self.emit_ws_event,
+                play_locally=play_locally,
+            )
+        finally:
+            if self.wake_engine is not None:
+                self.wake_engine.set_speaking(False)
+
+        if self.state_machine.state == AssistantState.SPEAKING:
+            await self.state_machine.transition_to(
+                AssistantState.THINKING, {"progress_cue_done": True}, force=True
+            )
+
     async def _speak_response(self, spoken_text: str) -> None:
         if not spoken_text.strip():
             await self.state_machine.reset_to_idle("empty_speech")
+            self._drain_pending_antigravity_reports()
             return
 
         if self.state_machine.state != AssistantState.SPEAKING:
@@ -588,9 +698,11 @@ class JarvisOrchestrator:
         if self.wake_engine is not None:
             self.wake_engine.set_speaking(True)
 
+        play_locally = True
         try:
             async with self._ws_lock:
                 play_locally = len(self.ws_clients) == 0
+            self._last_spoken_text = spoken_text
             logger.info("Speaking (%s): %s", "local+ws" if play_locally else "ws", spoken_text)
             tts_summary = await self.tts.stream_to_hud(
                 spoken_text,
@@ -603,7 +715,18 @@ class JarvisOrchestrator:
                 self.wake_engine.set_speaking(False)
 
         if self.state_machine.state == AssistantState.SPEAKING:
-            await self.state_machine.transition_to(AssistantState.IDLE)
+            est_playback_sec = (
+                0.0
+                if play_locally
+                else min(20.0, max(1.0, len(spoken_text.split()) * 0.42))
+            )
+            self._last_spoken_until = time.monotonic() + est_playback_sec + 1.0
+            followup_timeout = self._arm_followup_window(extra_playback_sec=est_playback_sec)
+            idle_payload: dict[str, Any] = {}
+            if followup_timeout > 0.0:
+                idle_payload["followup_timeout_sec"] = followup_timeout
+            await self.state_machine.transition_to(AssistantState.IDLE, idle_payload or None)
+            self._drain_pending_antigravity_reports()
 
     async def handle_hud_message(self, raw_message: str) -> None:
         """Process inbound JSON commands sent from the HUD over /ws/hud."""
@@ -653,11 +776,22 @@ class JarvisOrchestrator:
         elif action == "TOGGLE_MUTE":
             muted_val = payload.get("muted") if "muted" in payload else None
             new_muted = self.set_mic_muted(muted_val)
+            if new_muted:
+                self._disarm_followup_window()
             await self.emit_ws_event("TOOL_STATUS", {"tool": "microphone", "muted": new_muted})
+
+        elif action == "TTS_PLAYBACK_ENDED":
+            # Browser finished playing TTS out loud: start the exact silence countdown now!
+            if self.state_machine.state == AssistantState.IDLE and self._conversation_expires_at > 0.0:
+                self._last_spoken_until = time.monotonic() + 0.6
+                self._arm_followup_window(extra_playback_sec=0.0)
 
         elif action == "RESET_MEMORY":
             self.memory.clear()
             await self.emit_ws_event("TOOL_STATUS", {"tool": "memory", "status": "cleared"})
+
+        elif action == "CLOSE_ANTIGRAVITY_SESSION":
+            await self.close_antigravity_session()
 
     def set_mic_muted(self, muted: bool | None = None) -> bool:
         """Toggle or explicitly set microphone mute state."""
@@ -667,32 +801,105 @@ class JarvisOrchestrator:
             return self.mic_stream.toggle_mute()
         return self.mic_stream.set_muted(bool(muted))
 
+    def _load_active_antigravity_session(self) -> dict[str, Any] | None:
+        """Read the persisted temporary Antigravity session JSON if active."""
+        session_path = self.settings.ANTIGRAVITY_TASKS_PATH.parent / "antigravity_session.json"
+        if not session_path.is_file():
+            return None
+        try:
+            data = json.loads(session_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("active"):
+                return data
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
+    async def handle_antigravity_session_update(
+        self,
+        session: AntigravitySessionUpdateRequest,
+    ) -> dict[str, Any]:
+        """Broadcast an Antigravity session/checklist update silently to the HUD (no TTS)."""
+        payload = session.model_dump(mode="json")
+        await self.emit_ws_event(EventType.ANTIGRAVITY_SESSION.value, payload)
+        return {
+            "status": "UPDATED",
+            "active": session.active,
+            "tasks_count": len(session.tasks),
+            "ws_clients": len(self.ws_clients),
+        }
+
+    async def close_antigravity_session(self) -> dict[str, Any]:
+        """Clear temporary Antigravity session & draft files and hide the HUD checklist partition."""
+        base_dir = self.settings.ANTIGRAVITY_TASKS_PATH.parent
+        with contextlib.suppress(Exception):
+            (base_dir / "antigravity_session.json").unlink(missing_ok=True)
+        with contextlib.suppress(Exception):
+            (base_dir / "antigravity_draft.json").unlink(missing_ok=True)
+
+        closed_payload = AntigravitySessionUpdateRequest(active=False).model_dump(mode="json")
+        await self.emit_ws_event(EventType.ANTIGRAVITY_SESSION.value, closed_payload)
+        return {"status": "CLOSED", "active": False, "ws_clients": len(self.ws_clients)}
+
     async def handle_antigravity_report(self, report: AntigravityReportRequest) -> dict[str, Any]:
-        """Broadcast an Antigravity task report, record it to memory, and speak it if idle."""
+        """Broadcast an Antigravity task report; update silently unless it is good news (COMPLETED/SUCCESS), which is spoken aloud."""
         payload = report.model_dump(mode="json")
         await self.emit_ws_event(EventType.ANTIGRAVITY_REPORT.value, payload)
 
         workspace_label = report.workspace or "the project"
+        compact_mem_summary = " ".join(report.summary.replace("`", "").replace("*", "").split())[:380]
         self.memory.add_exchange(
-            f"Antigravity IDE status update for {workspace_label}.",
-            report.summary,
+            f"Antigravity status update for {workspace_label}.",
+            compact_mem_summary,
             source="antigravity",
         )
 
+        is_good_news = report.status.strip().upper() in ("COMPLETED", "SUCCESS")
         spoken_now = False
-        if self.state_machine.state == AssistantState.IDLE and not self._turn_lock.locked():
-            spoken_now = True
-            self._spawn_task(self._speak_antigravity_summary(report.summary))
+        queued = False
+        if is_good_news:
+            if self.state_machine.state == AssistantState.IDLE and not self._turn_lock.locked():
+                spoken_now = True
+                self._spawn_task(self._speak_antigravity_summary(report))
+            else:
+                # Never interrupt the user mid-conversation; announce politely once IDLE
+                self._pending_antigravity_reports.append(report)
+                queued = True
 
-        return {"status": "RECEIVED", "spoken": spoken_now, "ws_clients": len(self.ws_clients)}
+        return {
+            "status": "RECEIVED",
+            "good_news": is_good_news,
+            "spoken": spoken_now,
+            "queued": queued,
+            "ws_clients": len(self.ws_clients),
+        }
 
-    async def _speak_antigravity_summary(self, summary: str) -> None:
+    def _drain_pending_antigravity_reports(self) -> None:
+        if not self._pending_antigravity_reports:
+            return
+        if self.state_machine.state != AssistantState.IDLE:
+            return
+        next_report = self._pending_antigravity_reports.popleft()
+        self._spawn_task(self._speak_antigravity_summary(next_report))
+
+    async def _speak_antigravity_summary(self, report: AntigravityReportRequest) -> None:
         async with self._turn_lock:
+            self._active_turn_task = asyncio.current_task()
             try:
-                await self._speak_response(summary)
+                spoken_text = report.summary
+                if self.router is not None and hasattr(self.router, "summarize_antigravity_report"):
+                    spoken_text = await self.router.summarize_antigravity_report(
+                        report.model_dump(mode="json")
+                    )
+                await self._speak_response(spoken_text)
+            except asyncio.CancelledError:
+                logger.info("Antigravity summary announcement interrupted by user.")
+                raise
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Failed speaking Antigravity summary: %s", exc)
                 await self.state_machine.reset_to_idle("antigravity_speech_error")
+            finally:
+                if self._active_turn_task is asyncio.current_task():
+                    self._active_turn_task = None
 
 
 def create_app(orchestrator: JarvisOrchestrator | None = None) -> FastAPI:
@@ -747,6 +954,10 @@ def create_app(orchestrator: JarvisOrchestrator | None = None) -> FastAPI:
     async def api_antigravity_report(report: AntigravityReportRequest) -> dict[str, Any]:
         return await orch.handle_antigravity_report(report)
 
+    @fastapi_app.post("/api/antigravity/session")
+    async def api_antigravity_session(session: AntigravitySessionUpdateRequest) -> dict[str, Any]:
+        return await orch.handle_antigravity_session_update(session)
+
     @fastapi_app.websocket("/ws/hud")
     async def ws_hud(websocket: WebSocket) -> None:
         origin = websocket.headers.get("origin")
@@ -765,6 +976,15 @@ def create_app(orchestrator: JarvisOrchestrator | None = None) -> FastAPI:
                 payload={"connected": True},
             )
             await websocket.send_text(initial.to_json())
+
+            active_session = orch._load_active_antigravity_session()
+            if active_session is not None:
+                session_env = StateEventEnvelope(
+                    event=EventType.ANTIGRAVITY_SESSION,
+                    state=orch.state_machine.state,
+                    payload=active_session,
+                )
+                await websocket.send_text(session_env.to_json())
 
             while True:
                 raw_msg = await websocket.receive_text()

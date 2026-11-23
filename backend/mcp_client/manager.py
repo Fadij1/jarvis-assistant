@@ -35,13 +35,25 @@ TelegramNotifyFn = Callable[[dict[str, Any]], Awaitable[None] | None]
 
 @dataclass
 class _ServerHandle:
-    """Tracks an active MCP stdio server connection and its discovered tool names."""
+    """Tracks an active MCP stdio server running in its own isolated asyncio task."""
 
     name: str
     config: dict[str, Any]
-    stack: AsyncExitStack
     session: ClientSession
+    stop_event: asyncio.Event
+    runner_task: asyncio.Task[None]
     tool_names: list[str] = field(default_factory=list)
+
+    async def close(self) -> None:
+        """Close the stdio_client & ClientSession inside the exact task that entered them."""
+        self.stop_event.set()
+        if not self.runner_task.done():
+            with contextlib.suppress(BaseException):
+                await asyncio.wait_for(self.runner_task, timeout=5.0)
+        if not self.runner_task.done():
+            self.runner_task.cancel()
+            with contextlib.suppress(BaseException):
+                await self.runner_task
 
 
 def _normalize_parameters_schema(raw_schema: Any) -> dict[str, Any]:
@@ -166,7 +178,7 @@ class MCPClientPool:
         )
 
     async def _connect_server(self, server_name: str, server_cfg: dict[str, Any]) -> bool:
-        """Connect a single stdio MCP server inside its own AsyncExitStack."""
+        """Connect a single stdio MCP server inside its own isolated asyncio task."""
         raw_cmd = str(server_cfg.get("command", "")).strip()
         if not raw_cmd:
             logger.warning("MCP server '%s' has no command; skipping.", server_name)
@@ -182,16 +194,39 @@ class MCPClientPool:
             for k, v in extra_env.items():
                 env[str(k)] = str(v)
 
-        stack = AsyncExitStack()
+        loop = asyncio.get_running_loop()
+        ready_fut: asyncio.Future[tuple[ClientSession, Any]] = loop.create_future()
+        stop_event = asyncio.Event()
+
+        async def _runner() -> None:
+            stack = AsyncExitStack()
+            try:
+                params = StdioServerParameters(command=resolved_cmd, args=args, env=env)
+                read_stream, write_stream = await stack.enter_async_context(stdio_client(params))
+                session = await stack.enter_async_context(ClientSession(read_stream, write_stream))
+                await asyncio.wait_for(session.initialize(), timeout=self.startup_timeout_sec)
+                tools_resp = await asyncio.wait_for(session.list_tools(), timeout=self.startup_timeout_sec)
+                if not ready_fut.done():
+                    ready_fut.set_result((session, tools_resp))
+                await stop_event.wait()
+            except BaseException as exc:  # noqa: BLE001
+                if not ready_fut.done():
+                    ready_fut.set_exception(exc)
+            finally:
+                with contextlib.suppress(BaseException):
+                    await stack.aclose()
+
+        runner_task = asyncio.create_task(_runner(), name=f"mcp-server-{server_name}")
         try:
-            params = StdioServerParameters(command=resolved_cmd, args=args, env=env)
-            read_stream, write_stream = await stack.enter_async_context(stdio_client(params))
-            session = await stack.enter_async_context(ClientSession(read_stream, write_stream))
-            await asyncio.wait_for(session.initialize(), timeout=self.startup_timeout_sec)
-            tools_resp = await asyncio.wait_for(session.list_tools(), timeout=self.startup_timeout_sec)
+            session, tools_resp = await asyncio.wait_for(
+                ready_fut, timeout=self.startup_timeout_sec + 5.0
+            )
         except BaseException as exc:  # noqa: BLE001
-            with contextlib.suppress(BaseException):
-                await stack.aclose()
+            stop_event.set()
+            if not runner_task.done():
+                runner_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await runner_task
             if isinstance(exc, asyncio.CancelledError):
                 raise
             logger.warning("MCP server '%s' failed to start (skipping): %s", server_name, exc)
@@ -218,8 +253,9 @@ class MCPClientPool:
         self._servers[server_name] = _ServerHandle(
             name=server_name,
             config=server_cfg,
-            stack=stack,
             session=session,
+            stop_event=stop_event,
+            runner_task=runner_task,
             tool_names=discovered_names,
         )
         self._tool_schemas_by_server[server_name] = server_schemas
@@ -264,7 +300,7 @@ class MCPClientPool:
         old_handle = self._servers.pop(server_name, None)
         if old_handle is not None:
             with contextlib.suppress(BaseException):
-                await old_handle.stack.aclose()
+                await old_handle.close()
         logger.warning("Reconnecting crashed MCP stdio server '%s'...", server_name)
         ok = await self._connect_server(server_name, cfg)
         self._rebuild_aggregated_schemas()
@@ -464,4 +500,4 @@ class MCPClientPool:
             self.gemini_tools.clear()
             for handle in reversed(handles):
                 with contextlib.suppress(BaseException):
-                    await handle.stack.aclose()
+                    await handle.close()

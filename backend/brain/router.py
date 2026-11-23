@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 
 WsBroadcastFn = Callable[[str, dict[str, Any]], Awaitable[None] | None]
 TelegramNotifyFn = Callable[[dict[str, Any]], Awaitable[None] | None]
+ProgressNarrateFn = Callable[[str], Awaitable[None] | None]
 
 _DIAGRAM_KEYWORDS = (
     "architecture",
@@ -182,6 +183,7 @@ class HybridBrainRouter:
         source: str = "voice",
         ws_broadcast_fn: WsBroadcastFn | None = None,
         telegram_notify_fn: TelegramNotifyFn | None = None,
+        progress_narrate_fn: ProgressNarrateFn | None = None,
     ) -> dict[str, Any]:
         """Execute a full conversational turn (English normalization, tool loop, memory, HUD canvas)."""
         raw_text = user_text.strip()
@@ -210,8 +212,14 @@ class HybridBrainRouter:
         english_user_text = await self.ensure_english_input(raw_text)
 
         persistent_facts = self.fact_store.format_facts_for_prompt()
+        antigravity_draft = self._read_antigravity_draft_summary()
+        antigravity_session = self._read_antigravity_session_summary()
         messages = self.memory.build_messages(
-            build_system_prompt(persistent_facts=persistent_facts),
+            build_system_prompt(
+                persistent_facts=persistent_facts,
+                antigravity_draft=antigravity_draft,
+                antigravity_session=antigravity_session,
+            ),
             english_user_text,
         )
         tools = self._get_available_tools()
@@ -280,10 +288,67 @@ class HybridBrainRouter:
                 except json.JSONDecodeError:
                     t_args = {}
 
+                cue = self._build_progress_cue(t_name, t_args)
+                if cue and progress_narrate_fn is not None:
+                    res = progress_narrate_fn(cue)
+                    if inspect.isawaitable(res):
+                        await res
+
                 tool_result = await self._execute_mcp_tool(
                     t_name, t_args, ws_broadcast_fn, telegram_notify_fn
                 )
                 executed_tools.append({"name": t_name, "arguments": t_args, "result": tool_result})
+
+                # Broadcast immediate HUD updates for Antigravity session & task dispatch
+                if t_name in (
+                    "antigravity_create_project",
+                    "antigravity_open_workspace",
+                    "antigravity_dispatch_task",
+                    "antigravity_close_session",
+                ) and ws_broadcast_fn is not None:
+                    inner = tool_result.get("result") if isinstance(tool_result, dict) else None
+                    if t_name == "antigravity_dispatch_task" and isinstance(inner, dict) and inner.get("status") == "DISPATCHED":
+                        hud_res = ws_broadcast_fn(
+                            "ANTIGRAVITY_REPORT",
+                            {
+                                "task_id": inner.get("task_id"),
+                                "task_title": str(t_args.get("prompt", ""))[:90],
+                                "workspace": inner.get("workspace", ""),
+                                "model": inner.get("model", ""),
+                                "effort": inner.get("effort", ""),
+                                "status": "DISPATCHED",
+                                "summary": (
+                                    f"Running in Antigravity with {inner.get('model')} "
+                                    f"({inner.get('effort')} effort). Waiting for completion..."
+                                ),
+                                "changed_files": [],
+                            },
+                        )
+                        if inspect.isawaitable(hud_res):
+                            await hud_res
+
+                    session_payload = self._read_antigravity_session_payload()
+                    if session_payload is not None:
+                        sess_res = ws_broadcast_fn("ANTIGRAVITY_SESSION", session_payload)
+                        if inspect.isawaitable(sess_res):
+                            await sess_res
+                    elif t_name == "antigravity_close_session":
+                        sess_res = ws_broadcast_fn(
+                            "ANTIGRAVITY_SESSION",
+                            {
+                                "active": False,
+                                "project_name": "",
+                                "workspace_path": "",
+                                "model": "",
+                                "model_id": "",
+                                "effort": "",
+                                "conversation_id": "",
+                                "tasks": [],
+                            },
+                        )
+                        if inspect.isawaitable(sess_res):
+                            await sess_res
+
                 messages.append(
                     {
                         "role": "tool",
@@ -316,6 +381,137 @@ class HybridBrainRouter:
             "tool_calls": executed_tools,
             "memory_saved_count": len(parsed.memory_updates),
         }
+
+    def _read_antigravity_draft_summary(self) -> str:
+        """Read active pending Antigravity draft so multi-turn voice selection never loses state."""
+        draft_path = self.settings.ANTIGRAVITY_TASKS_PATH.parent / "antigravity_draft.json"
+        if not draft_path.is_file():
+            return ""
+        try:
+            data = json.loads(draft_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or not any(str(v).strip() for v in data.values()):
+                return ""
+            parts = [
+                f"- project: {data.get('project_name') or data.get('workspace_path') or '(not set)'}",
+                f"- workspace_path: {data.get('workspace_path') or '(not set)'}",
+                f"- prompt: {data.get('prompt') or '(not set yet — ask user)'}",
+                f"- model: {data.get('model') or '(not set yet)'}",
+                f"- effort: {data.get('effort') or '(not set yet)'}",
+            ]
+            return "\n".join(parts)
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _read_antigravity_session_payload(self) -> dict[str, Any] | None:
+        """Read the raw temporary Antigravity session JSON if active."""
+        session_path = self.settings.ANTIGRAVITY_TASKS_PATH.parent / "antigravity_session.json"
+        if not session_path.is_file():
+            return None
+        try:
+            data = json.loads(session_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("active"):
+                return data
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
+    def _read_antigravity_session_summary(self) -> str:
+        """Format active temporary Antigravity session & checklist for the system prompt."""
+        data = self._read_antigravity_session_payload()
+        if not data:
+            return ""
+        raw_tasks = data.get("tasks")
+        tasks: list[Any] = raw_tasks if isinstance(raw_tasks, list) else []
+        done_count = sum(
+            1 for t in tasks if isinstance(t, dict) and str(t.get("status", "")).upper() == "COMPLETED"
+        )
+        parts = [
+            f"- active_project: {data.get('project_name') or data.get('workspace_path') or '(not set)'}",
+            f"- workspace_path: {data.get('workspace_path') or '(not set)'}",
+            f"- stored_model: {data.get('model') or '(not set yet)'}",
+            f"- stored_effort: {data.get('effort') or '(not set yet)'}",
+            f"- conversation_id: {data.get('conversation_id') or '(new session)'}",
+            f"- checklist_progress: {done_count}/{len(tasks)} completed",
+        ]
+        for t in tasks[-5:]:
+            if isinstance(t, dict):
+                parts.append(f"  * [{t.get('status', 'RUNNING')}] {str(t.get('title') or '')[:80]}")
+        return "\n".join(parts)
+
+    def _build_progress_cue(self, tool_name: str, args: dict[str, Any]) -> str:
+        """Return a brief spoken narration cue before executing Antigravity actions."""
+        if tool_name == "antigravity_open_workspace":
+            proj = str(args.get("project_name_or_path") or "your project").strip()
+            return f"Selecting {proj} in Antigravity, Sir."
+        if tool_name == "antigravity_create_project":
+            proj = str(args.get("project_name") or "your new project").strip()
+            return f"Creating {proj} in your Projects folder, Sir."
+        if tool_name == "antigravity_dispatch_task":
+            prompt = str(args.get("prompt") or "").strip()
+            model = str(args.get("model") or "").strip()
+            effort = str(args.get("effort") or "").strip()
+            if prompt and model and effort:
+                return f"Sending your prompt to Antigravity with {model} at {effort} effort, Sir."
+            if prompt:
+                session = self._read_antigravity_session_payload()
+                if session and session.get("model") and session.get("effort"):
+                    return (
+                        f"Sending your follow-up task to Antigravity with {session['model']} "
+                        f"at {session['effort']} effort, Sir."
+                    )
+        return ""
+
+    async def summarize_antigravity_report(self, report: dict[str, Any]) -> str:
+        """Convert a raw Antigravity completion report into warm, spoken British English prose."""
+        raw_summary = str(report.get("summary") or "").strip()
+        if not raw_summary:
+            return "Antigravity has finished its task, Sir, though it did not include a detailed summary."
+
+        workspace = str(report.get("workspace") or "your project")
+        model = str(report.get("model") or "Antigravity")
+        effort = str(report.get("effort") or "")
+        status = str(report.get("status") or "COMPLETED")
+        changed_files = report.get("changed_files") or []
+        files_note = ", ".join(str(f) for f in changed_files[:8]) if changed_files else "none reported"
+
+        summary_messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are J.A.R.V.I.S., a concise British personal assistant. "
+                    "Summarize Google Antigravity's completed task aloud for your creator (addressing him as 'Sir'). "
+                    "Keep it crisp: 2 to 3 short spoken sentences max covering the key result and modified files. "
+                    "Do NOT use markdown, bullet points, or raw code blocks—output ONLY plain spoken English text."
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"Workspace: {workspace}\n"
+                    f"Model: {model} ({effort or 'default'} effort)\n"
+                    f"Status: {status}\n"
+                    f"Changed files: {files_note}\n"
+                    f"Raw Antigravity conclusion:\n{raw_summary[:3000]}"
+                ),
+            },
+        ]
+        try:
+            resp, _backend, _model = await self._call_with_fallback(
+                preferred_backend="GROQ",
+                messages=summary_messages,
+                tools=None,
+            )
+            spoken = strip_thinking_tags(resp.choices[0].message.content or "").strip()
+            if spoken:
+                return spoken
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("LLM Antigravity summarization fallback: %s", exc)
+
+        # Clean plain-text fallback when offline
+        plain = " ".join(raw_summary.replace("`", "").replace("*", "").split())
+        if len(plain) > 360:
+            plain = plain[:357].rsplit(" ", 1)[0] + "..."
+        return f"Sir, Antigravity has finished on {workspace}. {plain}"
 
     def _get_available_tools(self) -> list[dict[str, Any]] | None:
         if self.mcp_manager is None:
