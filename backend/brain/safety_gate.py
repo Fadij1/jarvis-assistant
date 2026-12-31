@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import os
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
@@ -61,6 +62,42 @@ def opens_runnable_file(tool_name: str, tool_args: dict[str, Any] | None) -> boo
     return tool_name == "system_open_app" and bool(_SCRIPT_HOST_RE.search(app_name))
 
 
+_TERMINALS = {
+    "alacritty.exe", "bash.exe", "cmd.exe", "conhost.exe", "mintty.exe", "openconsole.exe", "powershell.exe",
+    "powershell_ise.exe", "putty.exe", "pwsh.exe", "ubuntu.exe", "warp.exe", "wezterm-gui.exe",
+    "windowsterminal.exe", "wsl.exe", "wt.exe",
+}  # fmt: skip
+
+
+def controls_a_terminal(tool_name: str, tool_args: dict[str, Any] | None) -> bool:
+    """Return True when the mouse or keyboard would be used to run a command, which always needs approval."""
+    args = tool_args if isinstance(tool_args, dict) else {}
+    action = str(args.get("action") or "").strip().lower()
+    if tool_name == "system_keyboard_action":
+        keys = set(re.split(r"[\s+]+", str(args.get("keys") or "").lower()))
+        if action == "hotkey" and keys & {"win", "windows", "super"} and keys & {"r", "x"}:
+            return True  # opens the Run box or the menu with the terminals
+    elif tool_name != "system_mouse_action" or action not in ("right_click", "middle_click"):  # these paste
+        return False
+    if os.name != "nt":
+        return False
+    from backend.mcp_client.custom_servers import system_mcp
+
+    window_query = str(args.get("window_query") or "")
+    try:
+        if tool_name == "system_mouse_action" and not window_query.strip():
+            target = system_mcp.find_mouse_target(args.get("x"), args.get("y"))
+        else:
+            target = system_mcp.find_input_target(window_query)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not tell which window %s is for: %s", tool_name, exc)
+        return True
+    if target is None:
+        return False
+    process = str(target.get("process_name") or "").lower()
+    return process in _TERMINALS or (process == "explorer.exe" and target.get("title") == "Run")
+
+
 class PreExecutionSafetyGate:
     """Intercepts high-risk tool calls and awaits explicit user approval via HUD or Telegram."""
 
@@ -102,7 +139,7 @@ class PreExecutionSafetyGate:
         tool_args: dict[str, Any] | None = None,
     ) -> bool:
         """Return True when `tool_name` requires user approval before execution."""
-        if opens_runnable_file(tool_name, tool_args):
+        if opens_runnable_file(tool_name, tool_args) or controls_a_terminal(tool_name, tool_args):
             return True
         if tool_name not in self.high_risk_tools:
             return False

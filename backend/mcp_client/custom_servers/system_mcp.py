@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import ctypes
-import functools
 import html
 import json
 import os
@@ -17,10 +17,10 @@ import threading
 import time
 import urllib.parse
 import webbrowser
-from collections.abc import Callable
+from collections.abc import Iterator
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import psutil
@@ -30,6 +30,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from backend.mcp_client.custom_servers import _input  # noqa: E402
 from backend.mcp_client.custom_servers._stdio import background_tool, run_stdio_server  # noqa: E402
 from backend.mcp_client.custom_servers._volume import open_speakers  # noqa: E402
 from backend.paths import WORKSPACE_DIR  # noqa: E402
@@ -1159,7 +1160,7 @@ _APP_NICKNAMES = {
 _WINDOW_FILLER_RE = re.compile(r"\b(?:the|my|app|application|window|program)\b")
 
 
-def _find_matching_window(window_query: str) -> dict[str, Any] | None:
+def _find_matching_window(window_query: str, *, skip_hud: bool = False) -> dict[str, Any] | None:
     """Find the window the user means. "Chrome" is Chrome itself, not a page or file that mentions it."""
     raw = (window_query or "").strip().lower()
     query = _normalize_app_token(_WINDOW_FILLER_RE.sub(" ", raw).removesuffix(".exe"))
@@ -1193,7 +1194,77 @@ def _find_matching_window(window_query: str) -> dict[str, Any] | None:
         return 4 if raw in title or (query and query in plain_title) else None
 
     ranked = [(rank, window) for window in _enumerate_top_windows() if (rank := _rank(window)) is not None]
+    if skip_hud:
+        ranked = [pair for pair in ranked if not _is_hud(pair[1])]
     return min(ranked, key=lambda pair: pair[0])[1] if ranked else None
+
+
+def _is_hud(window: dict[str, Any]) -> bool:
+    """JARVIS's own window, in the desktop app or in a browser."""
+    return str(window.get("title") or "").startswith("J.A.R.V.I.S.")
+
+
+def _front_window() -> dict[str, Any]:
+    info = system_get_active_window()
+    return {
+        "hwnd": _input.foreground_window(),
+        "title": str(info.get("window_title") or ""),
+        "process_name": str(info.get("process_name") or ""),
+    }
+
+
+def find_input_target(window_query: str = "") -> dict[str, Any] | None:
+    """The window that typing or clicking is meant for: the named one, else the one in front, never the HUD."""
+    if window_query.strip():
+        return _find_matching_window(window_query, skip_hud=True)
+    front = _front_window()
+    if front["hwnd"] and not _is_hud(front):
+        return front
+    # The user is looking at the HUD, so they mean the window behind it. Windows are listed front to back.
+    return next((w for w in _enumerate_top_windows() if not _is_hud(w) and _input.accepts_input(int(w["hwnd"]))), None)
+
+
+def find_mouse_target(x: int | None = None, y: int | None = None) -> dict[str, Any] | None:
+    """The window under a point, or under the cursor."""
+    point = _input.cursor_position() if x is None or y is None or (x, y) == (-1, -1) else (int(x), int(y))
+    hwnd = _input.window_at(*point)
+    window = next((w for w in _enumerate_top_windows() if int(w["hwnd"]) == hwnd), None)
+    return find_input_target() if window is not None and _is_hud(window) else window
+
+
+def _focus_input_target(window_query: str = "", wait_seconds: float = 4.0) -> tuple[dict[str, Any] | None, str]:
+    """Bring that window to the front. Returns (window, "") or (None, why not)."""
+    deadline = time.monotonic() + (max(0.0, wait_seconds) if window_query.strip() else 0.0)
+    target = find_input_target(window_query)
+    while target is None and time.monotonic() < deadline:  # an app that was just opened needs a moment
+        time.sleep(0.25)
+        target = find_input_target(window_query)
+    if target is None:
+        return None, f"No open window matches '{window_query}'." if window_query.strip() else "No window is open."
+    if not _input.bring_to_front(int(target["hwnd"])):
+        return None, f"Windows didn't let '{target['title']}' come to the front, so nothing was typed or clicked."
+    return target, ""
+
+
+@contextlib.contextmanager
+def _hud_out_of_the_way() -> Iterator[None]:
+    """The desktop HUD stays on top of everything, so step aside for a moment to reach what's behind it."""
+    covering = [
+        int(w["hwnd"])
+        for w in _enumerate_top_windows()
+        if _is_hud(w) and _input.is_always_on_top(int(w["hwnd"])) and _input.is_in_view(int(w["hwnd"]))
+    ]
+    for hwnd in covering:
+        _input.minimize_quietly(hwnd)
+    if covering:
+        time.sleep(0.35)
+    try:
+        yield
+    finally:
+        if covering:
+            time.sleep(0.15)
+        for hwnd in covering:
+            _input.unminimize_quietly(hwnd)
 
 
 _KNOWN_APP_NAMES: dict[str, str] = {
@@ -1546,8 +1617,8 @@ def system_window_action(action: str, window_query: str = "") -> dict[str, Any]:
 
     hwnd = int(match["hwnd"])
     if act == "focus":
-        user32.ShowWindow(hwnd, 9)
-        user32.SetForegroundWindow(hwnd)
+        if not _input.bring_to_front(hwnd):
+            return {"status": "ERROR", "action": act, "error": f"Windows didn't let '{match['title']}' come to the front."}
     elif act == "minimize":
         user32.ShowWindow(hwnd, 6)
     elif act == "maximize":
@@ -1778,44 +1849,57 @@ def knowledge_search(query: str, max_results: int = 5) -> dict[str, Any]:
         kb.close()
 
 
-def _click_screen_xy(x: int, y: int) -> None:
-    user32 = ctypes.windll.user32
-    try:
-        user32.SetProcessDPIAware()
-    except Exception:  # noqa: BLE001
-        pass
-    user32.SetCursorPos(int(x), int(y))
-    time.sleep(0.05)
-    user32.mouse_event(0x0002, 0, 0, 0, 0)
-    time.sleep(0.03)
-    user32.mouse_event(0x0004, 0, 0, 0, 0)
-
-
 @_background_tool
-def system_click_ui_element(element_text: str, window_query: str = "", wait_seconds: float = 2.5) -> dict[str, Any]:
-    """Focus an open app window and click a visible button, tab, or menu item by its text/label."""
+def system_click_ui_element(
+    element_text: str, window_query: str = "", wait_seconds: float = 4.0,
+    button: Literal["left", "right", "double"] = "left",
+) -> dict[str, Any]:
+    """Click something on screen by its label or description, e.g. 'Save' or 'the blue play button'. window_query names the app; without it the window in front is used. button: left, right, or double."""
     if os.name != "nt":
         return {"status": "ERROR", "error": "UI automation requires Windows OS."}
     target_text = (element_text or "").strip()
     if not target_text:
         return {"status": "ERROR", "error": "element_text must not be empty."}
+    click_kind = (button or "left").strip().lower()
+    if click_kind not in ("left", "right", "double"):
+        return {"status": "ERROR", "error": "button must be left, right, or double."}
+    _ensure_dpi_awareness()
+    try:
+        with _hud_out_of_the_way():
+            window, problem = _focus_input_target(window_query, min(8.0, float(wait_seconds)))
+            if window is None:
+                return {"status": "ERROR", "error": problem}
+            return _find_and_click(target_text, window, click_kind)
+    except _input.InputBlocked as exc:
+        return {"status": "ERROR", "error": str(exc)}
 
-    deadline = time.time() + max(0.0, min(8.0, float(wait_seconds)))
-    matched_win: dict[str, Any] | None = None
-    if window_query.strip():
-        while time.time() <= deadline:
-            matched_win = _find_matching_window(window_query)
-            if matched_win is not None:
-                break
-            time.sleep(0.35)
-        if matched_win is not None:
-            hwnd = int(matched_win["hwnd"])
-            ctypes.windll.user32.ShowWindow(hwnd, 9)
-            ctypes.windll.user32.SetForegroundWindow(hwnd)
-            time.sleep(0.6)
 
+def _click_at(x: int, y: int, kind: str) -> str:
+    """Click a point on screen. Returns why not, or an empty string."""
+    if not _input.is_on_screen(x, y):
+        return f"({x}, {y}) is outside the screen."
+    hwnd = _input.window_at(x, y)
+    if any(int(w["hwnd"]) == hwnd and _is_hud(w) for w in _enumerate_top_windows()):
+        return "JARVIS's own window is there, and he doesn't click his own buttons."
+    _input.move_cursor(x, y)
+    if kind == "double":
+        _input.click("left", 2)
+    else:
+        _input.click(kind)
+    return ""
+
+
+def _find_and_click(target_text: str, matched_win: dict[str, Any], click_kind: str) -> dict[str, Any]:
     safe_query = target_text.replace("'", "''")
-    hwnd_val = int(matched_win["hwnd"]) if matched_win else 0
+    hwnd_val = int(matched_win["hwnd"])
+
+    def _click(x: int, y: int, **found: Any) -> dict[str, Any]:
+        problem = _click_at(x, y, click_kind)
+        if problem:
+            return {"status": "ERROR", "error": problem}
+        time.sleep(0.6)
+        return {"status": "SUCCESS", **found, "x": x, "y": y, "window": matched_win.get("title")}
+
     ps_uia = f"""
 Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices;
 public class JarvisUiaDpi {{ [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); }}'
@@ -1827,22 +1911,27 @@ $root = if ({hwnd_val} -ne 0) {{
     [System.Windows.Automation.AutomationElement]::RootElement
 }}
 $cond = [System.Windows.Automation.Condition]::TrueCondition
+$ae = [System.Windows.Automation.AutomationElement]
+$cache = New-Object System.Windows.Automation.CacheRequest
+foreach ($p in $ae::NameProperty, $ae::BoundingRectangleProperty, $ae::ControlTypeProperty, $ae::IsOffscreenProperty) {{ $cache.Add($p) }}
+$cacheScope = $cache.Activate()
 $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
 $needle = '{safe_query}'.ToLowerInvariant()
 $bestScore = -1
 $bestOut = ''
 for ($i = 0; $i -lt $all.Count; $i++) {{
     $el = $all.Item($i)
-    $name = ($el.Current.Name | Out-String).Trim()
+    $name = "$($el.Cached.Name)".Trim()
     if (-not $name) {{ continue }}
     $low = $name.ToLowerInvariant()
     if (-not $low.Contains($needle)) {{ continue }}
-    $rect = $el.Current.BoundingRectangle
+    if ($el.Cached.IsOffscreen) {{ continue }}
+    $rect = $el.Cached.BoundingRectangle
     if ($rect.Width -le 2 -or $rect.Height -le 2 -or [double]::IsInfinity($rect.Left)) {{ continue }}
-    $ctrl = $el.Current.ControlType.ProgrammaticName
+    $ctrl = $el.Cached.ControlType.ProgrammaticName
     $score = 0
     if ($low -eq $needle) {{ $score += 10 }}
-    if ($ctrl -match 'Button|TabItem|MenuItem|ListItem|Hyperlink|TreeItem') {{ $score += 5 }}
+    if ($ctrl -match 'Button|TabItem|MenuItem|ListItem|Hyperlink|TreeItem|CheckBox|ComboBox|Edit') {{ $score += 5 }}
     if ($score -gt $bestScore) {{
         $bestScore = $score
         $cx = [int]($rect.Left + $rect.Width / 2)
@@ -1858,26 +1947,17 @@ if ($bestOut) {{ Write-Output $bestOut }}
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=10,
+            errors="replace",
+            timeout=20,
             check=False,
         )
         out_line = (res.stdout or "").strip().splitlines()[0] if (res.stdout or "").strip() else ""
         if "|" in out_line and "," in out_line.split("|", 1)[0]:
             coords_part, matched_name = out_line.split("|", 1)
             cx_str, cy_str = coords_part.split(",", 1)
-            cx, cy = int(cx_str), int(cy_str)
-            _click_screen_xy(cx, cy)
-            time.sleep(0.8)
-            return {
-                "status": "SUCCESS",
-                "method": "win32_uia",
-                "clicked_element": matched_name.strip(),
-                "x": cx,
-                "y": cy,
-                "window": matched_win.get("title") if matched_win else None,
-            }
-    except Exception:  # noqa: BLE001
-        pass
+            return _click(int(cx_str), int(cy_str), method="win32_uia", clicked_element=matched_name.strip())
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        pass  # look at the picture instead
 
     cap = system_take_screenshot(f"jarvis_ui_{int(time.time())}")
     if cap.get("status") != "SUCCESS":
@@ -1898,21 +1978,12 @@ if ($bestOut) {{ Write-Output $bestOut }}
             if m:
                 parsed = json.loads(m.group(0))
                 if parsed.get("found"):
-                    ctypes.windll.user32.SetProcessDPIAware()
                     sw = ctypes.windll.user32.GetSystemMetrics(0)
                     sh = ctypes.windll.user32.GetSystemMetrics(1)
                     cx = int(float(parsed["x"]) / 1000.0 * sw)
                     cy = int(float(parsed["y"]) / 1000.0 * sh)
-                    _click_screen_xy(cx, cy)
-                    return {
-                        "status": "SUCCESS",
-                        "method": f"vision:{vision_model}",
-                        "clicked_element": target_text,
-                        "x": cx,
-                        "y": cy,
-                        "window": matched_win.get("title") if matched_win else None,
-                    }
-        except Exception as exc:  # noqa: BLE001
+                    return _click(cx, cy, method=f"vision:{vision_model}", clicked_element=target_text)
+        except (ValueError, KeyError, TypeError) as exc:
             return {"status": "ERROR", "error": f"UI click vision fallback failed: {exc}"}
 
     return {"status": "ERROR", "error": f"Could not locate UI element '{target_text}' on screen."}
@@ -2051,9 +2122,7 @@ def _focus_browser_window(browser_kind: str, exe_stem: str = "") -> str | None:
             continue
         match = _find_matching_window(query)
         if match is not None:
-            hwnd = int(match["hwnd"])
-            ctypes.windll.user32.ShowWindow(hwnd, 9)
-            ctypes.windll.user32.SetForegroundWindow(hwnd)
+            _input.bring_to_front(int(match["hwnd"]))
             return str(match.get("title") or "")
     return None
 
@@ -2319,155 +2388,116 @@ async def system_browser_search_and_capture(
         return {"status": "ERROR", "browser": browser_kind, "url": target_url, "error": str(exc)}
 
 
-@mcp.tool()
-def system_mouse_action(action: str, x: int = -1, y: int = -1, scroll_amount: int = 4) -> dict[str, Any]:
-    """Control mouse cursor and wheel directly. Valid actions: get_position, move, click, right_click, double_click, scroll_up, scroll_down."""
+@_background_tool
+def system_mouse_action(
+    action: Literal[
+        "get_position", "move", "move_by", "click", "double_click", "right_click", "middle_click", "drag",
+        "scroll_up", "scroll_down", "scroll_left", "scroll_right",
+    ],
+    x: int | None = None,
+    y: int | None = None,
+    to_x: int | None = None,
+    to_y: int | None = None,
+    scroll_amount: int = 4,
+    window_query: str = "",
+) -> dict[str, Any]:
+    """Control the mouse. Actions: get_position, move (to x,y), move_by (x right, y down, in pixels from here), click, double_click, right_click, middle_click, drag (x,y to to_x,to_y), scroll_up, scroll_down, scroll_left, scroll_right (scroll_amount is wheel clicks: 3 is a little, 10 a lot). Without x,y it acts where the cursor is. window_query names the app to use. To click something by its label, use system_click_ui_element."""
     if os.name != "nt":
         return {"status": "ERROR", "error": "Mouse control requires Windows OS."}
-    user32 = ctypes.windll.user32
-    try:
-        user32.SetProcessDPIAware()
-    except Exception:  # noqa: BLE001
-        pass
-
-    class _POINT(ctypes.Structure):
-        _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
-
     act = (action or "").strip().lower()
-    if act == "get_position":
-        pt = _POINT()
-        user32.GetCursorPos(ctypes.byref(pt))
-        return {"status": "SUCCESS", "action": act, "x": int(pt.x), "y": int(pt.y)}
-
-    if x >= 0 and y >= 0:
-        user32.SetCursorPos(int(x), int(y))
-        time.sleep(0.03)
-
-    pt = _POINT()
-    user32.GetCursorPos(ctypes.byref(pt))
-
-    if act == "move":
-        return {"status": "SUCCESS", "action": act, "x": int(pt.x), "y": int(pt.y)}
-    if act == "click":
-        user32.mouse_event(0x0002, 0, 0, 0, 0)
-        time.sleep(0.02)
-        user32.mouse_event(0x0004, 0, 0, 0, 0)
-    elif act == "double_click":
-        for _ in range(2):
-            user32.mouse_event(0x0002, 0, 0, 0, 0)
-            time.sleep(0.02)
-            user32.mouse_event(0x0004, 0, 0, 0, 0)
-            time.sleep(0.04)
-    elif act == "right_click":
-        user32.mouse_event(0x0008, 0, 0, 0, 0)
-        time.sleep(0.02)
-        user32.mouse_event(0x0010, 0, 0, 0, 0)
-    elif act in ("scroll_up", "scroll_down"):
-        notches = max(1, min(30, int(scroll_amount)))
-        delta = notches * 120 if act == "scroll_up" else -(notches * 120)
-        user32.mouse_event(0x0800, 0, 0, delta, 0)
-    else:
+    clicks = {"click": "left", "double_click": "double", "right_click": "right", "middle_click": "middle"}
+    scrolls = {"scroll_up": (1, False), "scroll_down": (-1, False), "scroll_right": (1, True), "scroll_left": (-1, True)}
+    if act not in {"get_position", "move", "move_by", "drag", *clicks, *scrolls}:
         return {
             "status": "ERROR",
-            "error": "Supported mouse actions: get_position, move, click, right_click, double_click, scroll_up, scroll_down.",
+            "error": "Supported mouse actions: get_position, move, move_by, click, double_click, right_click, "
+            "middle_click, drag, scroll_up, scroll_down, scroll_left, scroll_right.",
         }
+    if (x, y) == (-1, -1):
+        x = y = None
+    if (x is None) != (y is None) or (act in ("move", "move_by", "drag") and x is None):
+        return {"status": "ERROR", "error": f"'{act}' needs both x and y."}
+    if act == "drag" and (to_x is None or to_y is None):
+        return {"status": "ERROR", "error": "'drag' needs x, y, to_x and to_y."}
 
-    return {"status": "SUCCESS", "action": act, "x": int(pt.x), "y": int(pt.y)}
+    _ensure_dpi_awareness()
+    here = _input.cursor_position()
+    if act == "get_position":
+        return {"status": "SUCCESS", "action": act, "x": here[0], "y": here[1]}
+    if x is None or y is None:
+        point = here
+    else:
+        point = (here[0] + int(x), here[1] + int(y)) if act == "move_by" else (int(x), int(y))
+    for spot in (point, (int(to_x), int(to_y))) if to_x is not None and to_y is not None else (point,):
+        if not _input.is_on_screen(*spot):
+            return {"status": "ERROR", "error": f"{spot} is outside the screen."}
+
+    window_title = ""
+    try:
+        if act in ("move", "move_by"):
+            _input.move_cursor(*point)
+        else:
+            with _hud_out_of_the_way():
+                on_hud = any(int(w["hwnd"]) == _input.window_at(*point) and _is_hud(w) for w in _enumerate_top_windows())
+                if window_query.strip() or on_hud:
+                    window, problem = _focus_input_target(window_query)
+                    if window is None:
+                        return {"status": "ERROR", "error": problem}
+                    window_title = str(window["title"])
+                    if act in scrolls and x is None:
+                        point = _input.window_center(int(window["hwnd"]))
+                if act in scrolls:
+                    direction, sideways = scrolls[act]
+                    if scroll_amount > 30:
+                        scroll_amount = round(scroll_amount / 100)  # meant as pixels
+                    _input.move_cursor(*point)
+                    _input.scroll(direction * max(1, min(30, int(scroll_amount))), horizontal=sideways)
+                elif act == "drag":
+                    _input.drag(point, (int(to_x or 0), int(to_y or 0)))
+                else:
+                    problem = _click_at(*point, clicks[act])
+                    if problem:
+                        return {"status": "ERROR", "error": problem}
+    except _input.InputBlocked as exc:
+        return {"status": "ERROR", "error": str(exc)}
+    now = _input.cursor_position()
+    return {"status": "SUCCESS", "action": act, "x": now[0], "y": now[1], **({"window": window_title} if window_title else {})}
 
 
-_KEY_VK_MAP: dict[str, int] = {
-    "ctrl": 0x11,
-    "control": 0x11,
-    "alt": 0x12,
-    "shift": 0x10,
-    "win": 0x5B,
-    "enter": 0x0D,
-    "return": 0x0D,
-    "tab": 0x09,
-    "esc": 0x1B,
-    "escape": 0x1B,
-    "space": 0x20,
-    "backspace": 0x08,
-    "delete": 0x2E,
-    "up": 0x26,
-    "down": 0x28,
-    "left": 0x25,
-    "right": 0x27,
-    "home": 0x24,
-    "end": 0x23,
-    "pgup": 0x21,
-    "pgdn": 0x22,
-    "f1": 0x70,
-    "f2": 0x71,
-    "f3": 0x72,
-    "f4": 0x73,
-    "f5": 0x74,
-    "f6": 0x75,
-    "f11": 0x7A,
-    "f12": 0x7B,
-}
-
-
-@mcp.tool()
-def system_keyboard_action(action: str, text: str = "", keys: str = "") -> dict[str, Any]:
-    """Type unicode text or press keyboard shortcuts/hotkeys in the active window (actions: 'type', 'hotkey', e.g. keys='ctrl+c')."""
+@_background_tool
+def system_keyboard_action(
+    action: Literal["type", "hotkey"], text: str = "", keys: str = "", window_query: str = "", repeat: int = 1
+) -> dict[str, Any]:
+    """Use the keyboard. action='type' types `text`; action='hotkey' presses `keys`, e.g. 'enter', 'ctrl+s', 'alt+tab', `repeat` times. window_query names the app to type in; without it the window in front is used, never JARVIS's own."""
     if os.name != "nt":
         return {"status": "ERROR", "error": "Keyboard control requires Windows OS."}
     act = (action or "").strip().lower()
-    user32 = ctypes.windll.user32
+    if act not in ("type", "hotkey"):
+        return {"status": "ERROR", "error": "Supported actions: 'type', 'hotkey'."}
+    if act == "type" and not text:
+        return {"status": "ERROR", "error": "text must not be empty for 'type' action."}
+    if len(text) > _MAX_TYPED_CHARS:
+        return {"status": "ERROR", "error": f"That is {len(text)} characters; the most he types at once is {_MAX_TYPED_CHARS}."}
+    try:
+        codes = _input.parse_keys(keys) if act == "hotkey" else []
+    except ValueError as exc:
+        return {"status": "ERROR", "error": str(exc)}
 
-    if act == "type":
-        clean_text = text or ""
-        if not clean_text:
-            return {"status": "ERROR", "error": "text must not be empty for 'type' action."}
+    window, problem = _focus_input_target(window_query)
+    if window is None:
+        return {"status": "ERROR", "error": problem}
+    try:
+        if act == "type":
+            _input.type_text(text)
+            return {"status": "SUCCESS", "action": act, "chars_typed": len(text), "window": window["title"]}
+        times = max(1, min(50, int(repeat)))
+        _input.press_keys(codes, times)
+        return {"status": "SUCCESS", "action": act, "keys": keys, "times": times, "window": window["title"]}
+    except _input.InputBlocked as exc:
+        return {"status": "ERROR", "error": str(exc)}
 
-        class _KEYBDINPUT(ctypes.Structure):
-            _fields_ = [
-                ("wVk", ctypes.c_ushort),
-                ("wScan", ctypes.c_ushort),
-                ("dwFlags", ctypes.c_ulong),
-                ("time", ctypes.c_ulong),
-                ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
-            ]
 
-        class _INPUT_UNION(ctypes.Union):
-            _fields_ = [("ki", _KEYBDINPUT), ("pad", ctypes.c_ubyte * 28)]
-
-        class _INPUT(ctypes.Structure):
-            _fields_ = [("type", ctypes.c_ulong), ("union", _INPUT_UNION)]
-
-        inputs: list[_INPUT] = []
-        extra = ctypes.c_ulong(0)
-        for ch in clean_text[:2000]:
-            code = ord(ch)
-            for flags in (0x0004, 0x0004 | 0x0002):
-                ki = _KEYBDINPUT(wVk=0, wScan=code, dwFlags=flags, time=0, dwExtraInfo=ctypes.pointer(extra))
-                inputs.append(_INPUT(type=1, union=_INPUT_UNION(ki=ki)))
-        arr = (_INPUT * len(inputs))(*inputs)
-        user32.SendInput(len(inputs), arr, ctypes.sizeof(_INPUT))
-        return {"status": "SUCCESS", "action": "type", "chars_typed": len(clean_text[:2000])}
-
-    if act == "hotkey":
-        parts = [p.strip().lower() for p in (keys or "").split("+") if p.strip()]
-        if not parts:
-            return {"status": "ERROR", "error": "keys must not be empty for 'hotkey' action (e.g. 'ctrl+s')."}
-        vks: list[int] = []
-        for p in parts:
-            if p in _KEY_VK_MAP:
-                vks.append(_KEY_VK_MAP[p])
-            elif len(p) == 1 and p.isalnum():
-                vks.append(ord(p.upper()))
-            else:
-                return {"status": "ERROR", "error": f"Unknown key token '{p}'."}
-        for vk in vks:
-            user32.keybd_event(vk, 0, 0, 0)
-            time.sleep(0.02)
-        for vk in reversed(vks):
-            user32.keybd_event(vk, 0, _KEYEVENTF_KEYUP, 0)
-            time.sleep(0.02)
-        return {"status": "SUCCESS", "action": "hotkey", "keys": "+".join(parts)}
-
-    return {"status": "ERROR", "error": "Supported actions: 'type', 'hotkey'."}
+_MAX_TYPED_CHARS = 5000
 
 
 @mcp.tool()

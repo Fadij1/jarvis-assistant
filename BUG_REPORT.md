@@ -33,7 +33,7 @@ Each has a test in [test_safety_fixes.py](tests/test_safety_fixes.py), except 7,
 
 Also closed along the way: opening a program or script with "open this file" now needs approval.
 
-**Still possible by design:** JARVIS and the browser agent can control the mouse and keyboard without approval, so they could type into an open terminal. Running a project's tests or scripts also runs whatever code that project contains.
+**Update:** typing or pasting into a terminal with the mouse and keyboard now needs approval as well. Two things are still possible: a terminal inside an editor such as VS Code isn't recognised as one, and running a project's tests or scripts runs whatever code that project contains.
 
 ## Fixed everyday bugs (8 to 18, and 35)
 

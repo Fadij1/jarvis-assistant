@@ -58,6 +58,7 @@ _SLOW_TOOL_TIMEOUTS_SEC: dict[str, float] = {
     "system_analyze_screen": 90.0,
     "system_browser_search_and_capture": 90.0,
     "system_click_ui_element": 90.0,
+    "system_keyboard_action": 90.0,
 }
 
 

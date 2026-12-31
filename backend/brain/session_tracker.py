@@ -52,7 +52,7 @@ def infer_app_target(tool_name: str, args: dict[str, Any]) -> str:
         return "Reminders"
     if tool_name == "system_get_weather":
         return "Weather"
-    if tool_name == "system_click_ui_element":
+    if tool_name in ("system_click_ui_element", "system_mouse_action", "system_keyboard_action"):
         return str(args.get("window_query") or "Desktop UI").strip().title()
     if tool_name == "system_send_telegram_image":
         return "Telegram"
@@ -140,6 +140,12 @@ def describe_tool_start(tool_name: str, args: dict[str, Any]) -> tuple[str, str]
         return ("Check weather", f"Fetching forecast for {args.get('location') or 'local area'}")
     if tool_name == "system_click_ui_element":
         return ("Click desktop UI", f"Clicking '{args.get('element_text', '')}' in {args.get('window_query') or 'active window'}")
+    if tool_name == "system_mouse_action":
+        action = str(args.get("action") or "move").replace("_", " ")
+        return ("Use the mouse", f"{action.capitalize()} in {args.get('window_query') or 'the window in front'}")
+    if tool_name == "system_keyboard_action":
+        what = f"'{str(args.get('text'))[:60]}'" if args.get("text") else str(args.get("keys") or "")
+        return ("Use the keyboard", f"{what} in {args.get('window_query') or 'the window in front'}")
     if tool_name == "system_send_telegram_image":
         return ("Send image to Telegram", f"Sending {args.get('image_path') or 'screenshot'} to Telegram")
     if tool_name == "knowledge_index_folder":

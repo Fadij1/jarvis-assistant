@@ -22,6 +22,9 @@ const TOOL_LABELS: Record<string, string> = {
   system_list_windows: "Checking open windows",
   system_window_action: "Arranging windows",
   system_close_app: "Closing an app",
+  system_click_ui_element: "Clicking on the screen",
+  system_mouse_action: "Using the mouse",
+  system_keyboard_action: "Using the keyboard",
   system_get_stats: "Reading system stats",
   system_analyze_screen: "Looking at your screen",
   system_take_screenshot: "Taking a screenshot",
@@ -62,7 +65,9 @@ export function toolLabel(tool: string | null | undefined): string {
 
 /** What the user is approving, phrased to follow "JARVIS needs your approval to". */
 export function approvalLabel(tool: string): string {
-  return tool === "system_open_path" || tool === "system_open_app" ? "Run a program or script" : toolLabel(tool);
+  if (tool === "system_open_path" || tool === "system_open_app") return "Run a program or script";
+  if (tool === "system_keyboard_action" || tool === "system_mouse_action") return "Type or paste into a terminal";
+  return toolLabel(tool);
 }
 
 /** Short model name without the vendor prefix, e.g. "qwen/qwen3.8-27b" becomes "qwen3.8-27b". */

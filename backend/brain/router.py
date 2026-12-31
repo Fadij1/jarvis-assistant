@@ -106,6 +106,10 @@ _SCREEN_ACTION_FOLLOWUP_KEYWORDS = (
     "type",
     "press",
     "scroll",
+    "drag",
+    "mouse",
+    "cursor",
+    "select",
     "send",
     "telegram",
     "screenshot",
@@ -211,6 +215,10 @@ _CORE_SYSTEM_TOOLS = {
     "system_get_weather",
     "system_lock_screen",
     "system_run_command",
+    # Always at hand, because people ask for these in too many ways to spot by keyword
+    "system_click_ui_element",
+    "system_mouse_action",
+    "system_keyboard_action",
 }
 
 # In the order they are tried when the preferred one fails
