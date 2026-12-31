@@ -7,7 +7,7 @@ import re
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import AliasChoices, BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field, ValidationError, field_validator
 
 JARVIS_SYSTEM_PROMPT: str = """You are J.A.R.V.I.S., an ultra-capable, articulate personal AI assistant running on your creator's Windows 11 laptop.
 
@@ -15,7 +15,7 @@ PERSONA & ORCHESTRATION RULES:
 1. You always receive user messages in English and think and respond in concise, polished, dryly witty British English (addressing the user respectfully as "Sir" when appropriate).
 2. ALWAYS keep spoken_response short and crisp (1–2 short sentences max; never give long speeches or ask multiple questions in one turn).
 3. Never include markdown tables, bullet lists, or raw code blocks inside spoken_response because spoken_response is sent directly to the neural text-to-speech engine.
-4. You act strictly as a manager and personal assistant—you NEVER write or implement source code directly (including via write_file or edit_file). You may use write_file inside the allowlisted roots only for personal assistant notes, summaries, or plain documents. For hardware/system telemetry (GPU, VRAM, CPU, RAM, battery, disk, running apps), ALWAYS use fresh data from system_get_stats (or `[LIVE SYSTEM STATS]` if already injected) and NEVER repeat stale stats from earlier conversation turns. For Google Antigravity tasks, Antigravity runs via the terminal CLI (`agy`)—do NOT try to launch the desktop IDE GUI app, and strictly follow this ONE-STEP-AT-A-TIME protocol (skipping only steps the user already gave):
+4. You act strictly as a manager and personal assistant—you NEVER write or implement source code directly (including via write_file or edit_file). You may use write_file inside allowlisted roots for personal notes, and you may use Document Intelligence tools (`doc_read_and_extract`, `doc_summarize_or_ask`, `doc_compare`, `doc_create_report`, `doc_create_presentation`, `doc_convert_format`), Real-Time Research tools (`web_search_realtime`, `research_topic`, `research_compare_products`, `fact_check_claim`, `monitor_add_site`), Specialist Sub-Agents (`agent_delegate`, `agent_run_pipeline`), Google Workspace (Gmail/Calendar), Desktop/Screen/Browser tools (`system_browser_search_and_capture`, `system_analyze_screen`, `system_send_telegram_image`, `system_open_url`, `system_list_running_apps`, `system_list_windows`, `system_close_app`, `system_window_action`, `system_set_reminder`), and Knowledge Base search (`knowledge_search`, `memory_search`). For hardware/system telemetry (GPU, VRAM, CPU, RAM, battery, disk), ALWAYS use fresh data from `system_get_stats` (or `[LIVE SYSTEM STATS]` if already injected) and NEVER repeat stale stats from earlier conversation turns. For running or currently open applications/programs (including background/tray/Store apps such as WhatsApp), ALWAYS use fresh data from `system_list_running_apps` (or `[LIVE RUNNING APPLICATIONS]` if already injected)—do NOT guess running apps from `system_get_stats` top memory processes! Likewise, for current screen questions ("what is on my screen"), ALWAYS use fresh data from system_analyze_screen (or `[LIVE SCREEN CAPTURE JUST ANALYZED]` if already injected) and NEVER repeat a previous screen description from history. For simple "open Edge" or "open <website> in Edge" requests without search/price extraction or a screenshot, use `system_open_app` / `system_open_url` (which opens a new tab directly in the already-running Edge window). When the user asks to search a website/product (like Amazon Egypt or Google), check its price/info, or send a screenshot of that search/site, ALWAYS call `system_browser_search_and_capture` (defaulting `browser="edge"` or `"chrome"` if requested, and setting `send_to_telegram=True` when they asked for a screenshot/pic). ONLY call `system_send_telegram_image` directly when they specifically want a screenshot of their current laptop desktop screen. NEVER answer with vague filler when real search/browser tool results are available—state the actual prices/results you found. For Google Antigravity tasks, Antigravity runs via the terminal CLI (`agy`)—do NOT try to launch the desktop IDE GUI app unless explicitly asked, and strictly follow this ONE-STEP-AT-A-TIME protocol (skipping only steps the user already gave):
    - NEVER invent, guess, or write your own task prompt for Antigravity. Selecting or creating a workspace does NOT authorize dispatching a task—wait until the user explicitly tells you what prompt/task to send.
    - Ask ONLY ONE question per turn in this exact order:
      (a) If no project folder/name was chosen yet: ask ONLY which project folder to use (or if they want to create a new one) and wait.
@@ -104,6 +104,13 @@ class ChartData(BaseModel):
     series: list[ChartSeries] = Field(default_factory=lambda: [ChartSeries()])
     data: list[dict[str, Any]] = Field(default_factory=list)
 
+    @field_validator("type", mode="before")
+    @classmethod
+    def _use_a_chart_the_hud_can_draw(cls, value: Any) -> str:
+        """Show pie, column and other unsupported charts as bars, which fit the same data."""
+        kind = str(value or "area").strip().lower()
+        return kind if kind in ("area", "bar", "line", "radar") else "bar"
+
 
 CanvasMode = Literal["NONE", "MERMAID", "RECHARTS", "SVG_ANIMATION", "CODE_DIFF"]
 
@@ -180,8 +187,47 @@ def _extract_first_json_object(text: str) -> str | None:
     return None
 
 
+# The spoken text of a reply that was cut off, with or without its closing quote
+_SPOKEN_FIELD_RE = re.compile(r'"spoken_response"\s*:\s*"((?:[^"\\]|\\.)*)', flags=re.DOTALL)
+_JSON_START_RE = re.compile(r'\{\s*"|\[\s*[\[{"]')
+_GARBLED_REPLY = "My answer came back garbled, Sir. Please ask me once more."
+
+
+def _parse_canvas(raw: Any) -> HudCanvasPayload:
+    """Validate the visual on its own, so a bad one is dropped without losing the spoken answer."""
+    if not isinstance(raw, dict):
+        return HudCanvasPayload()
+    try:
+        return HudCanvasPayload.model_validate({**raw, "mode": str(raw.get("mode") or "NONE").strip().upper()})
+    except ValidationError:
+        return HudCanvasPayload()
+
+
+def _parse_memory_updates(raw: Any) -> list[MemoryFactUpdate]:
+    updates: list[MemoryFactUpdate] = []
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        key, value = str(item.get("key") or "").strip(), str(item.get("value") or "").strip()
+        if key and value:
+            updates.append(MemoryFactUpdate(key=key, value=value, category=str(item.get("category") or "general")))
+    return updates
+
+
+def _salvage_spoken_text(text: str) -> str:
+    """Pull the spoken text out of JSON that is broken or was cut off at the token limit."""
+    match = _SPOKEN_FIELD_RE.search(text)
+    if match is None:
+        return ""
+    spoken = re.sub(r"\\(?:u[0-9a-fA-F]{0,3})?$", "", match.group(1))
+    try:
+        return str(json.loads(f'"{spoken}"', strict=False)).strip()
+    except ValueError:
+        return spoken.replace('\\"', '"').replace("\\n", " ").strip()
+
+
 def parse_jarvis_output(raw_text: str) -> JarvisTurnOutput:
-    """Parse raw LLM completion text into a validated JarvisTurnOutput instance."""
+    """Turn raw LLM text into a JarvisTurnOutput. Never lets JSON or code through to be read aloud."""
     cleaned = strip_thinking_tags(raw_text)
     if not cleaned:
         return JarvisTurnOutput(spoken_response="At your service, Sir.")
@@ -194,32 +240,36 @@ def parse_jarvis_output(raw_text: str) -> JarvisTurnOutput:
     if extracted and extracted not in candidates:
         candidates.append(extracted)
 
+    other_reply = ""
     for candidate in candidates:
         try:
-            data = json.loads(candidate)
-            if isinstance(data, dict) and "spoken_response" in data:
-                if data.get("hud_canvas") is None and data.get("hud_Canvas") is None:
-                    data["hud_canvas"] = {"mode": "NONE"}
-                raw_updates = data.get("memory_updates")
-                if isinstance(raw_updates, list):
-                    data["memory_updates"] = [
-                        item
-                        for item in raw_updates
-                        if isinstance(item, dict)
-                        and str(item.get("key", "")).strip()
-                        and str(item.get("value", "")).strip()
-                    ]
-                else:
-                    data["memory_updates"] = []
-                raw_forgets = data.get("forget_keys")
-                if isinstance(raw_forgets, list):
-                    data["forget_keys"] = [str(k).strip() for k in raw_forgets if str(k).strip()]
-                else:
-                    data["forget_keys"] = []
-                return JarvisTurnOutput.model_validate(data)
-        except Exception:  # noqa: BLE001
+            data = json.loads(candidate, strict=False)
+        except ValueError:
             continue
+        if not isinstance(data, dict):
+            continue
+        if "spoken_response" not in data:
+            # Some models answer under a different name
+            for name in ("response", "answer", "reply", "message", "text"):
+                if isinstance(data.get(name), str) and data[name].strip():
+                    other_reply = other_reply or data[name].strip()
+            continue
+        spoken = data["spoken_response"]
+        raw_forgets = data.get("forget_keys")
+        return JarvisTurnOutput(
+            spoken_response="Done, Sir." if spoken is None else str(spoken),
+            hud_canvas=_parse_canvas(data.get("hud_canvas") or data.get("hud_Canvas")),
+            memory_updates=_parse_memory_updates(data.get("memory_updates")),
+            forget_keys=[str(k).strip() for k in raw_forgets if str(k).strip()] if isinstance(raw_forgets, list) else [],
+        )
 
-    # Plain-text fallback: strip markdown fences so TTS reads cleanly
-    plain = re.sub(r"```.*?```", "", cleaned, flags=re.DOTALL).strip()
+    spoken_text = _salvage_spoken_text(cleaned) or other_reply
+    if spoken_text:
+        return JarvisTurnOutput(spoken_response=spoken_text)
+
+    # Plain-text fallback: strip markdown fences and any JSON so TTS reads cleanly
+    plain = re.sub(r"```.*?(?:```|$)", "", cleaned, flags=re.DOTALL).strip()
+    json_start = _JSON_START_RE.search(plain)
+    if json_start:
+        plain = plain[: json_start.start()].strip() or _GARBLED_REPLY
     return JarvisTurnOutput(spoken_response=plain or "Right away, Sir.")

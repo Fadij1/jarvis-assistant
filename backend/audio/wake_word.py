@@ -6,6 +6,7 @@ import asyncio
 import collections
 import inspect
 import logging
+import threading
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -35,10 +36,12 @@ class WakeWordAndVADEngine:
         vad_model: Any | None = None,
         barge_in_cooldown_sec: float = 0.4,
         wake_on_vad: bool = False,
+        on_wake_timeout: Callable[[], Any] | None = None,
     ) -> None:
         self.settings = settings
         self.on_wake_detected = on_wake_detected
         self.on_utterance_ready = on_utterance_ready
+        self.on_wake_timeout = on_wake_timeout
         self.loop = loop
         self.barge_in_cooldown_sec = barge_in_cooldown_sec
         self.wake_on_vad = wake_on_vad
@@ -69,6 +72,8 @@ class WakeWordAndVADEngine:
 
         # ~0.4 second pre-roll buffer (5 chunks x 80 ms @ 16 kHz = 400 ms)
         self.preroll_buffer: collections.deque[np.ndarray] = collections.deque(maxlen=5)
+        # The audio thread feeds chunks while the event loop starts and cancels captures
+        self._lock = threading.RLock()
         self._recent_vad_probs: collections.deque[float] = collections.deque(maxlen=12)
         self.active_utterance: list[np.ndarray] = []
         self.is_capturing_utterance = False
@@ -81,6 +86,7 @@ class WakeWordAndVADEngine:
         self._awaiting_initial_speech = False
         self._initial_wait_ms = 0.0
         self.last_utterance_had_explicit_wake = False
+        self.last_utterance_trigger = "vad"  # what started the capture: "wake_word", "manual" or "vad"
         self.last_utterance_started_at = 0.0
         self._agc_gain = 1.0
 
@@ -120,30 +126,41 @@ class WakeWordAndVADEngine:
 
     def trigger_manual_listen(self) -> None:
         """Start capturing an utterance immediately (for HUD Alt+Space or push-to-talk)."""
-        if self.is_capturing_utterance:
-            return
-        self.is_capturing_utterance = True
-        self.last_utterance_had_explicit_wake = True
-        self._awaiting_initial_speech = True
-        self._initial_wait_ms = 0.0
-        self._speech_onset_frames = 0
-        self.silence_ms = 0.0
-        self.active_utterance = list(self.preroll_buffer)
-        self.oww.reset()
+        with self._lock:
+            if self.is_capturing_utterance and self.last_utterance_had_explicit_wake:
+                return
+            # If background sound was already being recorded, keep only its last moments and start afresh,
+            # so what the user says next counts as a command instead of being ignored with the noise.
+            recent = self.active_utterance if self.is_capturing_utterance else list(self.preroll_buffer)
+            self.active_utterance = recent[-(self.preroll_buffer.maxlen or 5):]
+            self.is_capturing_utterance = True
+            self.last_utterance_had_explicit_wake = True
+            self.last_utterance_trigger = "manual"
+            self._awaiting_initial_speech = True
+            self._initial_wait_ms = 0.0
+            self._speech_onset_frames = 0
+            self.silence_ms = 0.0
+            self.oww.reset()
+
+    @property
+    def is_hearing_speech(self) -> bool:
+        """True while the user is mid-sentence, as opposed to waiting for them to start."""
+        return self.is_capturing_utterance and not self._awaiting_initial_speech
 
     def cancel_utterance(self) -> None:
         """Abort the current utterance capture without emitting on_utterance_ready."""
-        self.is_capturing_utterance = False
-        self.last_utterance_had_explicit_wake = False
-        self._awaiting_initial_speech = False
-        self._initial_wait_ms = 0.0
-        self._speech_onset_frames = 0
-        self.silence_ms = 0.0
-        self.active_utterance = []
-        self._recent_vad_probs.clear()
-        self.oww.reset()
-        if hasattr(self.vad, "reset_states"):
-            self.vad.reset_states()
+        with self._lock:
+            self.is_capturing_utterance = False
+            self.last_utterance_had_explicit_wake = False
+            self._awaiting_initial_speech = False
+            self._initial_wait_ms = 0.0
+            self._speech_onset_frames = 0
+            self.silence_ms = 0.0
+            self.active_utterance = []
+            self._recent_vad_probs.clear()
+            self.oww.reset()
+            if hasattr(self.vad, "reset_states"):
+                self.vad.reset_states()
 
     def predict_vad_prob(self, pcm_int16: np.ndarray) -> float:
         """Run Silero VAD on an int16 PCM chunk and return speech probability in [0.0, 1.0]."""
@@ -157,6 +174,10 @@ class WakeWordAndVADEngine:
         Uses AGC-boosted audio only for VAD/wake-word detection while keeping clean un-pumped
         raw PCM in the utterance buffer so Whisper STT receives distortion-free consonants.
         """
+        with self._lock:
+            return self._process_chunk(pcm_int16, vad_prob)
+
+    def _process_chunk(self, pcm_int16: np.ndarray, vad_prob: float | None) -> float:
         raw_pcm = np.asarray(pcm_int16, dtype=np.int16).reshape(-1)
         if raw_pcm.size == 0:
             return 0.0
@@ -177,6 +198,7 @@ class WakeWordAndVADEngine:
             if score >= self.effective_wake_threshold and recent_speech_vad >= vad_gate:
                 self.is_capturing_utterance = True
                 self.last_utterance_had_explicit_wake = True
+                self.last_utterance_trigger = "wake_word"
                 self.last_utterance_started_at = time.monotonic()
                 self._speech_onset_frames = 0
                 self.silence_ms = 0.0
@@ -198,6 +220,7 @@ class WakeWordAndVADEngine:
                 if self._speech_onset_frames >= 2:
                     self.is_capturing_utterance = True
                     self.last_utterance_had_explicit_wake = False
+                    self.last_utterance_trigger = "vad"
                     self.last_utterance_started_at = time.monotonic()
                     self._speech_onset_frames = 0
                     self.silence_ms = 0.0
@@ -218,6 +241,12 @@ class WakeWordAndVADEngine:
                 if self._initial_wait_ms >= 2500.0:
                     # Timed out waiting for follow-up speech after bare wake chime
                     self.cancel_utterance()
+                    if self.on_wake_timeout is not None:
+                        cb = self.on_wake_timeout
+                        if inspect.iscoroutinefunction(cb) and self.loop is not None:
+                            asyncio.run_coroutine_threadsafe(cb(), self.loop)
+                        elif callable(cb):
+                            cb()
                     return self._last_wake_score
         elif prob < self.settings.VAD_SPEECH_THRESHOLD:
             self.silence_ms += chunk_duration_ms

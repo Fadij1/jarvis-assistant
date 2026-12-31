@@ -26,6 +26,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from backend.config import Settings, get_settings  # noqa: E402
+from backend.mcp_client.custom_servers._stdio import run_stdio_server  # noqa: E402
 
 logger = logging.getLogger(__name__)
 mcp = FastMCP("antigravity-ide")
@@ -126,6 +127,7 @@ def discover_gemini_models(
             try:
                 proc = subprocess.run(
                     [agy_bin, "models"],
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     timeout=15,
@@ -541,6 +543,7 @@ def _detect_git_changed_files(workspace: Path) -> list[str]:
     try:
         res = subprocess.run(
             ["git", "status", "--short"],
+            stdin=subprocess.DEVNULL,  # inheriting the server's stdin makes git hang on Windows
             cwd=str(workspace),
             capture_output=True,
             text=True,
@@ -649,6 +652,7 @@ def _run_agy_background_task(
         proc = subprocess.run(
             cmd,
             cwd=str(workspace),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -1223,6 +1227,7 @@ def antigravity_run_command(command: str, workspace_path: str, timeout_sec: int 
     try:
         proc = subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", cmd_text],
+            stdin=subprocess.DEVNULL,
             cwd=str(workspace),
             capture_output=True,
             text=True,
@@ -1244,7 +1249,7 @@ def antigravity_run_command(command: str, workspace_path: str, timeout_sec: int 
 
 def main() -> None:
     """Run the Antigravity IDE & CLI MCP server over stdio."""
-    mcp.run(transport="stdio")
+    run_stdio_server(mcp)
 
 
 if __name__ == "__main__":

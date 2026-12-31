@@ -32,6 +32,20 @@
       ],
       "env": {}
     },
+    "intelligence-docs-memory": {
+      "command": "C:/Users/fadij/Desktop/jarvis-assistant/.venv/Scripts/python.exe",
+      "args": [
+        "C:/Users/fadij/Desktop/jarvis-assistant/backend/mcp_client/custom_servers/intelligence_mcp.py"
+      ],
+      "env": {}
+    },
+    "agents-and-research": {
+      "command": "C:/Users/fadij/Desktop/jarvis-assistant/.venv/Scripts/python.exe",
+      "args": [
+        "C:/Users/fadij/Desktop/jarvis-assistant/backend/mcp_client/custom_servers/agents_research_mcp.py"
+      ],
+      "env": {}
+    },
     "whatsapp": {
       "disabled": true,
       "command": "C:/Users/fadij/Desktop/jarvis-assistant/.venv/Scripts/python.exe",

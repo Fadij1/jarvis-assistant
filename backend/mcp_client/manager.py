@@ -33,6 +33,39 @@ WsBroadcastFn = Callable[[str, dict[str, Any]], Awaitable[None] | None]
 TelegramNotifyFn = Callable[[dict[str, Any]], Awaitable[None] | None]
 
 
+# Tools that legitimately need longer than the default limit (seconds).
+_SLOW_TOOL_TIMEOUTS_SEC: dict[str, float] = {
+    "agent_delegate": 600.0,
+    "agent_run_pipeline": 900.0,
+    "research_topic": 240.0,
+    "research_compare_products": 180.0,
+    "research_extract_sources": 180.0,
+    "research_fact_check": 180.0,
+    "research_read_website": 90.0,
+    "research_create_report": 300.0,
+    "monitor_check_now": 300.0,
+    "knowledge_index_folder": 600.0,
+    "knowledge_search": 300.0,  # the first search builds the index
+    "doc_read_and_extract": 120.0,
+    "doc_summarize_or_ask": 120.0,
+    "doc_compare": 120.0,
+    "doc_convert_format": 120.0,
+    "memory_daily_summary": 90.0,
+    "system_install_software": 150.0,
+    "system_run_command": 75.0,
+    "antigravity_run_command": 75.0,
+    "system_analyze_screen": 90.0,
+    "system_browser_search_and_capture": 90.0,
+    "system_click_ui_element": 90.0,
+    # The first Google call waits for the user to sign in
+    "summarize_unread_emails": 240.0,
+    "create_gmail_draft": 240.0,
+    "send_email": 240.0,
+    "list_upcoming_calendar_events": 240.0,
+    "create_calendar_event": 240.0,
+}
+
+
 @dataclass
 class _ServerHandle:
     """Tracks an active MCP stdio server running in its own isolated asyncio task."""
@@ -143,6 +176,10 @@ class MCPClientPool:
         self.gemini_tools: list[dict[str, Any]] = []
         self._tool_schemas_by_server: dict[str, list[dict[str, Any]]] = {}
         self._lock = asyncio.Lock()
+        self._reconnect_locks: dict[str, asyncio.Lock] = {}
+
+    def _timeout_for(self, tool_name: str) -> float:
+        return max(self.tool_timeout_sec, _SLOW_TOOL_TIMEOUTS_SEC.get(tool_name, 0.0))
 
     @property
     def active_servers(self) -> list[str]:
@@ -338,10 +375,15 @@ class MCPClientPool:
         arguments: dict[str, Any] | None = None,
         ws_broadcast_fn: WsBroadcastFn | None = None,
         telegram_notify_fn: TelegramNotifyFn | None = None,
+        emit_hud_state: bool = True,
     ) -> dict[str, Any]:
         """Execute an MCP tool with PreExecutionSafetyGate interception, timeout, and crash recovery."""
         args = dict(arguments or {})
         server_name = self.tool_to_server.get(tool_name)
+        reconnecting = self._reconnect_locks.get(server_name or "")
+        if reconnecting is not None and reconnecting.locked():
+            async with reconnecting:
+                pass  # another call is restarting this server; wait for it
         if server_name is None or server_name not in self._servers:
             return {
                 "status": "ERROR",
@@ -350,10 +392,11 @@ class MCPClientPool:
             }
 
         if self.safety_gate is not None and self.safety_gate.requires_confirmation(tool_name, args):
-            await self._transition_state_safe(
-                AssistantState.PRE_EXECUTION_CONFIRM,
-                {"tool": tool_name, "server": server_name},
-            )
+            if emit_hud_state:
+                await self._transition_state_safe(
+                    AssistantState.PRE_EXECUTION_CONFIRM,
+                    {"tool": tool_name, "server": server_name},
+                )
             await self._emit_tool_status(
                 ws_broadcast_fn,
                 {
@@ -370,10 +413,11 @@ class MCPClientPool:
                 telegram_notify_fn=telegram_notify_fn,
             )
             if not approved:
-                await self._transition_state_safe(
-                    AssistantState.THINKING,
-                    {"tool": tool_name, "status": "DENIED"},
-                )
+                if emit_hud_state and self.state_machine is not None and self.state_machine.state == AssistantState.PRE_EXECUTION_CONFIRM:
+                    await self._transition_state_safe(
+                        AssistantState.THINKING,
+                        {"tool": tool_name, "status": "DENIED"},
+                    )
                 await self._emit_tool_status(
                     ws_broadcast_fn,
                     {"tool": tool_name, "server": server_name, "status": "DENIED"},
@@ -385,10 +429,11 @@ class MCPClientPool:
                     "error": f"Execution of '{tool_name}' was rejected or timed out.",
                 }
 
-        await self._transition_state_safe(
-            AssistantState.EXECUTING_TOOL,
-            {"tool": tool_name, "server": server_name},
-        )
+        if emit_hud_state:
+            await self._transition_state_safe(
+                AssistantState.EXECUTING_TOOL,
+                {"tool": tool_name, "server": server_name},
+            )
         await self._emit_tool_status(
             ws_broadcast_fn,
             {
@@ -433,7 +478,10 @@ class MCPClientPool:
                 "status": "ERROR",
                 "tool": tool_name,
                 "server": server_name,
-                "error": f"Tool '{tool_name}' timed out after {self.tool_timeout_sec:.0f}s.",
+                "error": (
+                    f"Tool '{tool_name}' didn't finish within {self._timeout_for(tool_name):.0f} seconds. "
+                    "It may still be running, so check before trying again."
+                ),
             }
         except Exception as exc:  # noqa: BLE001
             logger.warning("Error executing MCP tool '%s' on '%s': %s", tool_name, server_name, exc)
@@ -448,10 +496,15 @@ class MCPClientPool:
                 "error": str(exc),
             }
         finally:
-            await self._transition_state_safe(
-                AssistantState.THINKING,
-                {"tool": tool_name, "server": server_name},
-            )
+            if (
+                emit_hud_state
+                and self.state_machine is not None
+                and self.state_machine.state == AssistantState.EXECUTING_TOOL
+            ):
+                await self._transition_state_safe(
+                    AssistantState.THINKING,
+                    {"tool": tool_name, "server": server_name},
+                )
 
     async def _invoke_with_recovery(
         self,
@@ -459,36 +512,33 @@ class MCPClientPool:
         tool_name: str,
         arguments: dict[str, Any],
     ) -> Any:
-        async with self._lock:
-            handle = self._servers.get(server_name)
-            if handle is None:
-                raise RuntimeError(f"Server '{server_name}' is not connected.")
-            try:
-                return await asyncio.wait_for(
-                    handle.session.call_tool(tool_name, arguments),
-                    timeout=self.tool_timeout_sec,
-                )
-            except asyncio.TimeoutError:
-                raise
-            except asyncio.CancelledError:
-                raise
-            except BaseException as first_exc:  # noqa: BLE001
-                logger.warning(
-                    "MCP tool '%s' on '%s' raised %s; attempting stdio server recovery...",
-                    tool_name,
-                    server_name,
-                    first_exc,
-                )
-                reconnected = await self._reconnect_server(server_name)
-                if not reconnected or server_name not in self._servers:
-                    raise RuntimeError(
-                        f"MCP server '{server_name}' crashed and could not reconnect: {first_exc}"
-                    ) from first_exc
-                recovered_handle = self._servers[server_name]
-                return await asyncio.wait_for(
-                    recovered_handle.session.call_tool(tool_name, arguments),
-                    timeout=self.tool_timeout_sec,
-                )
+        # Calls run side by side so a slow tool never holds up the others; only restarting a server takes turns.
+        handle = self._servers.get(server_name)
+        if handle is None:
+            raise RuntimeError(f"Server '{server_name}' is not connected.")
+        timeout = self._timeout_for(tool_name)
+        try:
+            return await asyncio.wait_for(handle.session.call_tool(tool_name, arguments), timeout=timeout)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            raise
+        except BaseException as first_exc:  # noqa: BLE001
+            logger.warning(
+                "MCP tool '%s' on '%s' raised %s; attempting stdio server recovery...",
+                tool_name,
+                server_name,
+                first_exc,
+            )
+            async with self._reconnect_locks.setdefault(server_name, asyncio.Lock()):
+                if self._servers.get(server_name) is handle:  # unless another call already restarted it
+                    await self._reconnect_server(server_name)
+                recovered_handle = self._servers.get(server_name)
+            if recovered_handle is None:
+                raise RuntimeError(
+                    f"MCP server '{server_name}' crashed and could not reconnect: {first_exc}"
+                ) from first_exc
+            return await asyncio.wait_for(
+                recovered_handle.session.call_tool(tool_name, arguments), timeout=timeout
+            )
 
     async def close(self) -> None:
         """Close all connected MCP server sessions and stdio pipes."""

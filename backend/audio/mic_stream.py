@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 from collections import deque
 from collections.abc import Callable
 from typing import Any
@@ -15,6 +16,9 @@ from scipy.signal import resample_poly
 from backend.config import Settings
 
 logger = logging.getLogger(__name__)
+
+# An unplugged microphone often leaves its stream "open" but silent, so also watch for audio still arriving.
+_NO_AUDIO_LIMIT_SEC = 3.0
 
 
 def list_input_devices(*, refresh: bool = False) -> list[dict[str, Any]]:
@@ -113,11 +117,24 @@ class MicStream:
         self._active_samplerate: int = settings.MIC_SAMPLE_RATE
         self._resampler: _ChunkResampler | None = None
         self._stream_error: str | None = None
+        self._last_audio_at = 0.0
 
     @property
     def is_running(self) -> bool:
         """True when the underlying PortAudio InputStream is open and active."""
-        return self._stream is not None and bool(self._stream.active)
+        try:
+            return self._stream is not None and bool(self._stream.active)
+        except Exception:  # noqa: BLE001 - PortAudio raises once the device behind the stream is gone
+            return False
+
+    @property
+    def is_healthy(self) -> bool:
+        """True while audio is really arriving (muting doesn't count as a fault)."""
+        return (
+            self.is_running
+            and self._stream_error is None
+            and time.monotonic() - self._last_audio_at < _NO_AUDIO_LIMIT_SEC
+        )
 
     @property
     def muted(self) -> bool:
@@ -201,13 +218,13 @@ class MicStream:
         self.start()
 
     def recover_if_needed(self) -> bool:
-        """Recover stream automatically if PortAudio reported an error or stopped."""
-        if self.is_running and self._stream_error is None:
+        """Reopen the stream if PortAudio reported an error, stopped, or went silent. Returns True once it works."""
+        if self.is_healthy:
             return True
         logger.warning("MicStream inactive or errored (%s); attempting recovery.", self._stream_error)
         try:
+            self.stop()  # before the refresh, which shuts PortAudio down under any open stream
             list_input_devices(refresh=True)
-            self.stop()
             self.start()
             return True
         except Exception as exc:  # noqa: BLE001
@@ -252,6 +269,7 @@ class MicStream:
             device=device,
             callback=self._audio_callback,
         )
+        self._last_audio_at = time.monotonic()
         stream.start()
         self._stream = stream
         self._active_device = device
@@ -264,6 +282,7 @@ class MicStream:
         _time_info: Any,
         status: sd.CallbackFlags,
     ) -> None:
+        self._last_audio_at = time.monotonic()
         if status:
             if status.input_overflow:
                 logger.debug("MicStream input overflow")

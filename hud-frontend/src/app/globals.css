@@ -2,8 +2,18 @@
 @tailwind components;
 @tailwind utilities;
 
+/* Registered so the whole HUD can glide from one state colour to the next. */
+@property --accent {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #00f0ff;
+}
+
 :root {
   color-scheme: dark;
+  /* Bahnschrift is the DIN engineering face built into Windows, so the HUD needs no font download. */
+  --font-hud: "Bahnschrift", "DIN Alternate", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-code: "Cascadia Code", "Cascadia Mono", Consolas, ui-monospace, monospace;
 }
 
 html,
@@ -12,83 +22,221 @@ body {
   padding: 0;
   width: 100vw;
   height: 100vh;
+  height: 100dvh;
   overflow: hidden;
   background: transparent;
   color: #e2f8ff;
-  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
-    "Helvetica Neue", Arial, sans-serif;
+  font-family: var(--font-hud);
   -webkit-font-smoothing: antialiased;
 }
 
-/* Subtle sci-fi grid overlay when in Web Backdrop mode */
+.hud-root {
+  --accent: #00f0ff;
+  transition: --accent 700ms ease;
+}
+
+/* Subtle sci-fi grid overlay when in Web Backdrop mode, lit by the current state colour */
 .hud-grid-backdrop {
   background-color: #030812;
   background-image:
-    radial-gradient(circle at 50% 45%, rgba(0, 240, 255, 0.12) 0%, rgba(0, 119, 255, 0.05) 38%, rgba(3, 8, 18, 0.98) 78%),
+    radial-gradient(
+      circle at 50% 42%,
+      color-mix(in srgb, var(--accent) 13%, transparent) 0%,
+      color-mix(in srgb, var(--accent) 5%, transparent) 36%,
+      rgba(3, 8, 18, 0.98) 78%
+    ),
     linear-gradient(rgba(0, 240, 255, 0.04) 1px, transparent 1px),
     linear-gradient(90deg, rgba(0, 240, 255, 0.04) 1px, transparent 1px);
   background-size: 100% 100%, 48px 48px, 48px 48px;
 }
 
+/* Holographic glass shared by every floating surface */
+.hud-glass {
+  background: linear-gradient(180deg, rgba(8, 22, 40, 0.82), rgba(4, 13, 26, 0.86));
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  box-shadow:
+    0 0 28px color-mix(in srgb, var(--accent) 14%, transparent),
+    inset 0 1px 0 color-mix(in srgb, var(--accent) 20%, transparent);
+  backdrop-filter: blur(18px);
+}
+
+/* Lit edge on the side panel, where it meets the core */
+.hud-edge-light::before {
+  content: "";
+  position: absolute;
+  inset: 24px auto 24px -1px;
+  width: 2px;
+  border-radius: 2px;
+  background: linear-gradient(180deg, transparent, var(--accent) 30%, var(--accent) 70%, transparent);
+  box-shadow: 0 0 14px var(--accent);
+}
+
+.hud-row {
+  border: 1px solid rgba(148, 197, 226, 0.13);
+  background: rgba(10, 26, 46, 0.55);
+  border-radius: 10px;
+}
+
+.hud-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(148, 197, 226, 0.22);
+  background: rgba(12, 30, 52, 0.6);
+  color: #d5ebf6;
+  font-size: 13px;
+  transition: background-color 160ms, border-color 160ms, color 160ms;
+}
+
+.hud-btn:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+  background: color-mix(in srgb, var(--accent) 14%, rgba(12, 30, 52, 0.6));
+  color: #fff;
+}
+
+.hud-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.hud-btn-primary {
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+  color: #fff;
+}
+
+.hud-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  border-radius: 10px;
+  color: #a9c4d4;
+  transition: background-color 160ms, color 160ms;
+}
+
+.hud-icon-btn:hover:not(:disabled) {
+  background: rgba(148, 197, 226, 0.14);
+  color: #fff;
+}
+
+.hud-input {
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(148, 197, 226, 0.22);
+  background: rgba(2, 9, 20, 0.7);
+  color: #f1faff;
+  font-size: 13px;
+}
+
+.hud-input::placeholder {
+  color: #7f98a9;
+}
+
+.hud-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+:where(button, a, select, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 /* Custom thin holographic scrollbars */
 ::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
+  width: 6px;
+  height: 6px;
 }
 
 ::-webkit-scrollbar-track {
-  background: rgba(3, 12, 26, 0.5);
+  background: transparent;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(0, 240, 255, 0.35);
+  background: rgba(0, 240, 255, 0.28);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(0, 240, 255, 0.65);
+  background: rgba(0, 240, 255, 0.6);
 }
 
-/* Dynamic HUD holographic entrance & shimmer animations */
+/* Panels slide in from the edge they belong to; nothing else animates on entry */
 @keyframes hudSlideInLeft {
-  0% {
+  from {
     opacity: 0;
-    transform: translateX(-28px) scale(0.97);
-  }
-  100% {
-    opacity: 1;
-    transform: translateX(0) scale(1);
+    transform: translateX(-28px);
   }
 }
 
-@keyframes hudItemPop {
-  0% {
+@keyframes hudSlideInRight {
+  from {
     opacity: 0;
-    transform: translateY(8px);
+    transform: translateX(40px);
   }
-  100% {
-    opacity: 1;
-    transform: translateY(0);
+}
+
+@keyframes hudDrop {
+  from {
+    opacity: 0;
+    transform: translateY(-14px);
   }
 }
 
 @keyframes hudScanSweep {
-  0% {
+  from {
     transform: translateX(-100%);
   }
-  100% {
-    transform: translateX(220%);
+  to {
+    transform: translateX(320%);
   }
 }
 
 .animate-hud-slide-left {
-  animation: hudSlideInLeft 0.34s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: hudSlideInLeft 0.36s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-.animate-hud-item {
-  animation: hudItemPop 0.28s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+.animate-hud-slide-right {
+  animation: hudSlideInRight 0.36s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.animate-hud-drop {
+  animation: hudDrop 0.3s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .animate-hud-scan {
   animation: hudScanSweep 1.8s ease-in-out infinite;
+}
+
+/* The talk button breathes only while JARVIS is actually listening */
+@keyframes hudListenPulse {
+  from {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 60%, transparent);
+  }
+  to {
+    box-shadow: 0 0 0 18px transparent;
+  }
+}
+
+.animate-hud-listen {
+  animation: hudListenPulse 1.3s ease-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

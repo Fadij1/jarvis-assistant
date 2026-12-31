@@ -1,9 +1,11 @@
-"""Shared sliding-window and persistent SQLite memory across HUD, voice, and Telegram."""
+"""Shared sliding-window and persistent SQLite memory with FTS5 history search, semantic vectors, project scopes, and daily summaries."""
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import logging
+import os
 import re
 import sqlite3
 import threading
@@ -13,9 +15,12 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 logger = logging.getLogger(__name__)
 
 _KEY_CLEAN_RE = re.compile(r"[^a-z0-9_]+")
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _normalize_fact_key(raw_key: str) -> str:
@@ -23,8 +28,60 @@ def _normalize_fact_key(raw_key: str) -> str:
     return cleaned[:80]
 
 
+def _normalize_project_name(raw_project: str | None) -> str:
+    clean = re.sub(r"[^a-zA-Z0-9._-]+", "-", (raw_project or "").strip()).strip("-.")
+    return clean[:64] if clean else "global"
+
+
+def _read_gemini_key() -> str:
+    val = os.getenv("GEMINI_API_KEY", "").strip()
+    if val and "your_" not in val.lower():
+        return val
+    env_file = _REPO_ROOT / ".env"
+    if env_file.is_file():
+        for raw_line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw_line.strip()
+            if line.startswith("GEMINI_API_KEY="):
+                cand = line.split("=", 1)[1].strip().strip('"').strip("'")
+                if cand and "your_" not in cand.lower():
+                    return cand
+    return ""
+
+
+def _embed_text_gemini(text: str) -> list[float] | None:
+    """Compute a Gemini text embedding vector (returns None when offline or unconfigured)."""
+    api_key = _read_gemini_key()
+    clean = (text or "").strip()
+    if not api_key or not clean:
+        return None
+    try:
+        from google import genai
+
+        client = genai.Client(api_key=api_key)
+        for model_id in ("gemini-embedding-001", "text-embedding-004"):
+            try:
+                res = client.models.embed_content(model=model_id, contents=clean[:4000])
+                embeddings = getattr(res, "embeddings", None) or []
+                if embeddings and getattr(embeddings[0], "values", None):
+                    return [float(x) for x in embeddings[0].values]
+            except Exception:  # noqa: BLE001
+                continue
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def _cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
+    a = np.asarray(vec_a, dtype=np.float32)
+    b = np.asarray(vec_b, dtype=np.float32)
+    if a.shape != b.shape or a.size == 0:
+        return 0.0
+    denom = float(np.linalg.norm(a) * np.linalg.norm(b))
+    return float(np.dot(a, b) / denom) if denom > 1e-8 else 0.0
+
+
 class PersistentMemoryStore:
-    """SQLite-backed long-term memory for durable user facts and conversation logs."""
+    """SQLite-backed long-term memory with project scopes, FTS5 conversation search, semantic recall, and daily summaries."""
 
     def __init__(self, db_path: Path | None = None) -> None:
         self.db_path = db_path
@@ -46,10 +103,16 @@ class PersistentMemoryStore:
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL,
                     category TEXT NOT NULL DEFAULT 'general',
+                    project TEXT NOT NULL DEFAULT 'global',
                     updated_at REAL NOT NULL
                 );
                 """
             )
+            # Non-destructive migration for existing user_facts tables without project column
+            cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(user_facts);").fetchall()}
+            if "project" not in cols:
+                self._conn.execute("ALTER TABLE user_facts ADD COLUMN project TEXT NOT NULL DEFAULT 'global';")
+
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS conversation_turns (
@@ -61,42 +124,142 @@ class PersistentMemoryStore:
                 );
                 """
             )
+            self._conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS conversation_fts USING fts5(
+                    turn_id UNINDEXED,
+                    user_text,
+                    assistant_text,
+                    source UNINDEXED,
+                    tokenize = 'unicode61'
+                );
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS memory_vectors (
+                    item_id TEXT PRIMARY KEY,
+                    item_type TEXT NOT NULL,
+                    project TEXT NOT NULL DEFAULT 'global',
+                    preview TEXT NOT NULL,
+                    embedding_json TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS daily_summaries (
+                    summary_date TEXT PRIMARY KEY,
+                    summary TEXT NOT NULL,
+                    highlights_json TEXT NOT NULL DEFAULT '[]',
+                    turn_count INTEGER NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL
+                );
+                """
+            )
+            self._backfill_conversation_fts()
 
-    def upsert_fact(self, key: str, value: str, category: str = "general") -> bool:
-        """Insert or update a durable user fact. Returns True if persisted."""
+    def _backfill_conversation_fts(self) -> None:
+        indexed_cnt_row = self._conn.execute("SELECT COUNT(*) AS cnt FROM conversation_fts;").fetchone()
+        turns_cnt_row = self._conn.execute("SELECT COUNT(*) AS cnt FROM conversation_turns;").fetchone()
+        indexed_cnt = int(indexed_cnt_row["cnt"]) if indexed_cnt_row else 0
+        turns_cnt = int(turns_cnt_row["cnt"]) if turns_cnt_row else 0
+        if turns_cnt > indexed_cnt:
+            rows = self._conn.execute(
+                """
+                SELECT id, user_text, assistant_text, source
+                FROM conversation_turns
+                WHERE CAST(id AS TEXT) NOT IN (SELECT turn_id FROM conversation_fts);
+                """
+            ).fetchall()
+            for r in rows:
+                self._conn.execute(
+                    "INSERT INTO conversation_fts (turn_id, user_text, assistant_text, source) VALUES (?, ?, ?, ?);",
+                    (str(r["id"]), r["user_text"], r["assistant_text"], r["source"]),
+                )
+
+    def _index_vector_if_possible(
+        self,
+        item_id: str,
+        item_type: str,
+        text: str,
+        *,
+        project: str = "global",
+    ) -> None:
+        if self.db_path is None:
+            return
+        vec = _embed_text_gemini(text)
+        if not vec:
+            return
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO memory_vectors (item_id, item_type, project, preview, embedding_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(item_id) DO UPDATE SET
+                    project = excluded.project,
+                    preview = excluded.preview,
+                    embedding_json = excluded.embedding_json,
+                    updated_at = excluded.updated_at;
+                """,
+                (item_id, item_type, project, text[:600], json.dumps(vec), round(time.time(), 3)),
+            )
+
+    def upsert_fact(
+        self,
+        key: str,
+        value: str,
+        category: str = "general",
+        project: str = "global",
+        *,
+        compute_embedding: bool = False,
+    ) -> bool:
+        """Insert or update a durable user fact (scoped to global or a specific project)."""
         norm_key = _normalize_fact_key(key)
         clean_val = str(value).strip()
         clean_cat = _normalize_fact_key(category or "general") or "general"
+        clean_proj = _normalize_project_name(project)
         if not norm_key or not clean_val:
             return False
         now = round(time.time(), 3)
         with self._lock, self._conn:
             self._conn.execute(
                 """
-                INSERT INTO user_facts (key, value, category, updated_at)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO user_facts (key, value, category, project, updated_at)
+                VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(key) DO UPDATE SET
                     value = excluded.value,
                     category = excluded.category,
+                    project = excluded.project,
                     updated_at = excluded.updated_at;
                 """,
-                (norm_key, clean_val, clean_cat, now),
+                (norm_key, clean_val, clean_cat, clean_proj, now),
+            )
+        if compute_embedding:
+            self._index_vector_if_possible(
+                f"fact:{norm_key}",
+                "fact",
+                f"[{clean_proj}/{clean_cat}] {norm_key}: {clean_val}",
+                project=clean_proj,
             )
         return True
 
     def upsert_facts(self, items: Sequence[Any]) -> int:
-        """Persist a batch of fact dicts or objects with key/value/category attributes."""
+        """Persist a batch of fact dicts or objects with key/value/category/project attributes."""
         count = 0
         for item in items:
             if isinstance(item, dict):
                 key = str(item.get("key", ""))
                 val = str(item.get("value", ""))
                 cat = str(item.get("category", "general"))
+                proj = str(item.get("project", "global"))
             else:
                 key = str(getattr(item, "key", ""))
                 val = str(getattr(item, "value", ""))
                 cat = str(getattr(item, "category", "general"))
-            if self.upsert_fact(key, val, category=cat):
+                proj = str(getattr(item, "project", "global"))
+            if self.upsert_fact(key, val, category=cat, project=proj):
                 count += 1
         return count
 
@@ -107,6 +270,7 @@ class PersistentMemoryStore:
             return False
         with self._lock, self._conn:
             cursor = self._conn.execute("DELETE FROM user_facts WHERE key = ?;", (norm_key,))
+            self._conn.execute("DELETE FROM memory_vectors WHERE item_id = ?;", (f"fact:{norm_key}",))
             return cursor.rowcount > 0
 
     def delete_facts(self, keys: Sequence[str]) -> int:
@@ -117,21 +281,38 @@ class PersistentMemoryStore:
                 deleted += 1
         return deleted
 
-    def get_all_facts(self) -> list[dict[str, Any]]:
-        """Return all stored persistent user facts sorted by category and key."""
+    def get_all_facts(self, project: str | None = None) -> list[dict[str, Any]]:
+        """Return stored persistent user facts (optionally filtered by project), sorted by project, category, key."""
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT key, value, category, updated_at FROM user_facts ORDER BY category ASC, key ASC;"
-            ).fetchall()
+            if project and project.strip() and project.strip().lower() != "all":
+                norm_proj = _normalize_project_name(project)
+                rows = self._conn.execute(
+                    "SELECT key, value, category, project, updated_at FROM user_facts WHERE project = ? ORDER BY category ASC, key ASC;",
+                    (norm_proj,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT key, value, category, project, updated_at FROM user_facts ORDER BY project ASC, category ASC, key ASC;"
+                ).fetchall()
         return [
             {
                 "key": row["key"],
                 "value": row["value"],
                 "category": row["category"],
+                "project": row["project"],
                 "updated_at": row["updated_at"],
             }
             for row in rows
         ]
+
+    def get_projects(self) -> list[str]:
+        """Return distinct memory project scopes present in user_facts."""
+        with self._lock:
+            rows = self._conn.execute("SELECT DISTINCT project FROM user_facts ORDER BY project ASC;").fetchall()
+        projects = [str(r["project"]) for r in rows if r["project"]]
+        if "global" not in projects:
+            projects.insert(0, "global")
+        return projects
 
     def fact_count(self) -> int:
         """Return count of stored persistent user facts."""
@@ -139,17 +320,23 @@ class PersistentMemoryStore:
             row = self._conn.execute("SELECT COUNT(*) AS cnt FROM user_facts;").fetchone()
         return int(row["cnt"]) if row is not None else 0
 
-    def format_facts_for_prompt(self) -> str:
+    def format_facts_for_prompt(self, project: str | None = None) -> str:
         """Format persistent SQLite facts as concise English lines for the system prompt."""
-        facts = self.get_all_facts()
+        facts = self.get_all_facts(project=project)
         if not facts:
             return ""
-        return "\n".join(f"- [{f['category']}] {f['key']}: {f['value']}" for f in facts)
+        lines: list[str] = []
+        for f in facts:
+            proj = f.get("project", "global")
+            prefix = f"[{f['category']}]" if proj == "global" else f"[{proj}/{f['category']}]"
+            lines.append(f"- {prefix} {f['key']}: {f['value']}")
+        return "\n".join(lines)
 
     def clear_facts(self) -> None:
         """Delete all stored persistent user facts."""
         with self._lock, self._conn:
             self._conn.execute("DELETE FROM user_facts;")
+            self._conn.execute("DELETE FROM memory_vectors WHERE item_type = 'fact';")
 
     def append_turn(
         self,
@@ -159,16 +346,22 @@ class PersistentMemoryStore:
         source: str = "voice",
         timestamp: float | None = None,
     ) -> None:
-        """Append a conversation turn to the SQLite conversation_turns log."""
+        """Append a conversation turn to SQLite conversation_turns and FTS5 index."""
         ts = round(timestamp if timestamp is not None else time.time(), 3)
         with self._lock, self._conn:
-            self._conn.execute(
+            cur = self._conn.execute(
                 """
                 INSERT INTO conversation_turns (user_text, assistant_text, source, timestamp)
                 VALUES (?, ?, ?, ?);
                 """,
                 (user_text, assistant_text, source, ts),
             )
+            turn_id = cur.lastrowid
+            if turn_id is not None:
+                self._conn.execute(
+                    "INSERT INTO conversation_fts (turn_id, user_text, assistant_text, source) VALUES (?, ?, ?, ?);",
+                    (str(turn_id), user_text, assistant_text, source),
+                )
 
     def get_recent_turns(self, limit: int = 20) -> list[dict[str, Any]]:
         """Return up to `limit` most recent turns in chronological order."""
@@ -193,10 +386,302 @@ class PersistentMemoryStore:
             for row in reversed(rows)
         ]
 
+    def search_conversations(self, query: str, *, limit: int = 10) -> list[dict[str, Any]]:
+        """Full-text search across stored conversation history via SQLite FTS5."""
+        clean = (query or "").strip()
+        if not clean:
+            return []
+        tokens = [
+            f'"{tok}"'
+            for tok in "".join(ch if ch.isalnum() or ch in ("_", "-") else " " for ch in clean).split()
+            if len(tok) >= 2
+        ]
+        if not tokens:
+            return []
+        fts_query = " OR ".join(tokens)
+        safe_limit = max(1, min(30, int(limit)))
+        try:
+            with self._lock:
+                rows = self._conn.execute(
+                    """
+                    SELECT t.id, t.user_text, t.assistant_text, t.source, t.timestamp,
+                           bm25(conversation_fts) AS rank
+                    FROM conversation_fts f
+                    JOIN conversation_turns t ON t.id = CAST(f.turn_id AS INTEGER)
+                    WHERE conversation_fts MATCH ?
+                    ORDER BY rank
+                    LIMIT ?;
+                    """,
+                    (fts_query, safe_limit),
+                ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        return [
+            {
+                "id": int(r["id"]),
+                "user": r["user_text"],
+                "assistant": r["assistant_text"],
+                "source": r["source"],
+                "timestamp": r["timestamp"],
+                "local_time": dt.datetime.fromtimestamp(float(r["timestamp"])).strftime("%Y-%m-%d %H:%M"),
+            }
+            for r in rows
+        ]
+
+    def ensure_fact_embeddings(self, max_to_embed: int = 25) -> int:
+        """Backfill Gemini vector embeddings for stored user facts that are not yet embedded."""
+        if self.db_path is None:
+            return 0
+        with self._lock:
+            existing_ids = {
+                str(r["item_id"])
+                for r in self._conn.execute("SELECT item_id FROM memory_vectors WHERE item_type = 'fact';").fetchall()
+            }
+        facts = self.get_all_facts()
+        embedded = 0
+        for f in facts:
+            item_id = f"fact:{f['key']}"
+            if item_id in existing_ids:
+                continue
+            self._index_vector_if_possible(
+                item_id,
+                "fact",
+                f"[{f['project']}/{f['category']}] {f['key']}: {f['value']}",
+                project=f["project"],
+            )
+            embedded += 1
+            if embedded >= max_to_embed:
+                break
+        return embedded
+
+    def semantic_search(
+        self,
+        query: str,
+        *,
+        project: str | None = None,
+        include_conversations: bool = True,
+        limit: int = 8,
+    ) -> dict[str, Any]:
+        """Hybrid semantic search (Gemini embeddings cosine similarity + FTS5/token matching) across facts and conversation history."""
+        clean = (query or "").strip()
+        if not clean:
+            return {"query": clean, "mode": "empty", "facts": [], "conversations": []}
+
+        safe_limit = max(1, min(20, int(limit)))
+        facts = self.get_all_facts(project=project if project and project.lower() != "all" else None)
+
+        query_vec = _embed_text_gemini(clean) if self.db_path is not None else None
+        mode = "keyword_fts5"
+        scored_facts: list[tuple[float, dict[str, Any]]] = []
+
+        if query_vec is not None:
+            self.ensure_fact_embeddings(max_to_embed=15)
+            with self._lock:
+                vec_rows = {
+                    str(r["item_id"]): json.loads(r["embedding_json"])
+                    for r in self._conn.execute(
+                        "SELECT item_id, embedding_json FROM memory_vectors WHERE item_type = 'fact';"
+                    ).fetchall()
+                }
+            if vec_rows:
+                mode = "hybrid_gemini_embeddings"
+            q_tokens = set(re.findall(r"[a-z0-9_]+", clean.lower()))
+            for f in facts:
+                vec = vec_rows.get(f"fact:{f['key']}")
+                sim = _cosine_similarity(query_vec, vec) if vec else 0.0
+                text_tokens = set(
+                    re.findall(r"[a-z0-9_]+", f"{f['key']} {f['value']} {f['category']} {f['project']}".lower())
+                )
+                overlap = (len(q_tokens & text_tokens) / max(1, len(q_tokens))) * 0.25 if q_tokens else 0.0
+                score = sim + overlap
+                if score > 0.25:
+                    entry = dict(f)
+                    entry["score"] = round(score, 4)
+                    scored_facts.append((score, entry))
+        else:
+            q_tokens = set(re.findall(r"[a-z0-9_]+", clean.lower()))
+            for f in facts:
+                hay = f"{f['key']} {f['value']} {f['category']} {f['project']}".lower()
+                text_tokens = set(re.findall(r"[a-z0-9_]+", hay))
+                hits = len(q_tokens & text_tokens)
+                if clean.lower() in hay:
+                    hits += 2
+                if hits > 0:
+                    entry = dict(f)
+                    entry["score"] = float(hits)
+                    scored_facts.append((float(hits), entry))
+
+        scored_facts.sort(key=lambda pair: pair[0], reverse=True)
+        matched_facts = [item for _, item in scored_facts[:safe_limit]]
+        conv_hits = self.search_conversations(clean, limit=safe_limit) if include_conversations else []
+        return {
+            "query": clean,
+            "mode": mode,
+            "facts": matched_facts,
+            "conversations": conv_hits,
+        }
+
+    def list_turns_for_date(self, date_str: str | None = None) -> tuple[str, list[dict[str, Any]]]:
+        """Return (YYYY-MM-DD, turns) for a given local date (defaults to today)."""
+        target_day = dt.date.fromisoformat(date_str.strip()) if date_str and date_str.strip() else dt.date.today()
+        start_dt = dt.datetime.combine(target_day, dt.time.min)
+        end_dt = start_dt + dt.timedelta(days=1)
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT user_text, assistant_text, source, timestamp
+                FROM conversation_turns
+                WHERE timestamp >= ? AND timestamp < ?
+                ORDER BY timestamp ASC;
+                """,
+                (start_dt.timestamp(), end_dt.timestamp()),
+            ).fetchall()
+        turns = [
+            {
+                "user": r["user_text"],
+                "assistant": r["assistant_text"],
+                "source": r["source"],
+                "timestamp": r["timestamp"],
+                "time_str": dt.datetime.fromtimestamp(float(r["timestamp"])).strftime("%H:%M"),
+            }
+            for r in rows
+        ]
+        return target_day.isoformat(), turns
+
+    def get_daily_summary(self, date_str: str | None = None) -> dict[str, Any] | None:
+        iso_day = date_str.strip() if date_str and date_str.strip() else dt.date.today().isoformat()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT summary_date, summary, highlights_json, turn_count, updated_at FROM daily_summaries WHERE summary_date = ?;",
+                (iso_day,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "date": row["summary_date"],
+            "summary": row["summary"],
+            "highlights": json.loads(row["highlights_json"] or "[]"),
+            "turn_count": int(row["turn_count"]),
+            "updated_at": row["updated_at"],
+        }
+
+    def list_daily_summaries(self, limit: int = 14) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(60, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT summary_date, summary, highlights_json, turn_count, updated_at FROM daily_summaries ORDER BY summary_date DESC LIMIT ?;",
+                (safe_limit,),
+            ).fetchall()
+        return [
+            {
+                "date": r["summary_date"],
+                "summary": r["summary"],
+                "highlights": json.loads(r["highlights_json"] or "[]"),
+                "turn_count": int(r["turn_count"]),
+                "updated_at": r["updated_at"],
+            }
+            for r in rows
+        ]
+
+    def generate_daily_summary(self, date_str: str | None = None, *, force_refresh: bool = True) -> dict[str, Any]:
+        """Compile, persist, and return a daily activity summary for `date_str` (YYYY-MM-DD)."""
+        iso_day, turns = self.list_turns_for_date(date_str)
+        existing = self.get_daily_summary(iso_day)
+        if not force_refresh and existing is not None and existing["turn_count"] == len(turns):
+            return existing
+
+        if not turns:
+            summary_text = f"No JARVIS conversations or automated tool turns were recorded on {iso_day}."
+            highlights: list[str] = []
+        else:
+            highlights = [f"[{t['time_str']}] {t['user'][:110]}" for t in turns[-8:]]
+            summary_text = (
+                f"On {iso_day}, JARVIS handled {len(turns)} interaction(s) across sources "
+                f"({', '.join(sorted({t['source'] for t in turns}))}). "
+                f"Recent requests included: {'; '.join(t['user'][:70] for t in turns[-4:])}."
+            )
+            transcript_lines = "\n".join(
+                f"[{t['time_str']} | {t['source']}] User: {t['user'][:240]} | JARVIS: {t['assistant'][:240]}"
+                for t in turns[-30:]
+            )
+            digest_prompt = (
+                f"Summarize the user's laptop and assistant activity on {iso_day} in 3-5 concise bullet points "
+                f"(apps used, projects worked on, tasks completed, and open reminders/follow-ups).\n\n{transcript_lines}"
+            )
+            ai_txt = ""
+            api_key = _read_gemini_key()
+            if api_key:
+                try:
+                    from google import genai
+
+                    client = genai.Client(api_key=api_key)
+                    resp = client.models.generate_content(model="gemini-2.5-flash", contents=digest_prompt)
+                    ai_txt = (getattr(resp, "text", None) or "").strip()
+                except Exception:  # noqa: BLE001
+                    ai_txt = ""
+            if not ai_txt:
+                try:
+                    from openai import OpenAI
+                    from backend.config import get_settings, is_secret_configured
+
+                    cfg = get_settings()
+                    for key, base_url, mod in (
+                        (cfg.GROQ_API_KEY, cfg.GROQ_BASE_URL, cfg.GROQ_MODEL),
+                        (cfg.OPENROUTER_API_KEY, cfg.OPENROUTER_BASE_URL, cfg.OPENROUTER_MODEL),
+                    ):
+                        if not is_secret_configured(key):
+                            continue
+                        try:
+                            cli = OpenAI(api_key=key, base_url=base_url, timeout=15.0)
+                            comp = cli.chat.completions.create(
+                                model=mod,
+                                messages=[{"role": "user", "content": digest_prompt}],
+                                temperature=0.2,
+                                max_tokens=400,
+                            )
+                            cand = (comp.choices[0].message.content or "").strip()
+                            if cand:
+                                ai_txt = cand
+                                break
+                        except Exception:  # noqa: BLE001
+                            continue
+                except Exception:  # noqa: BLE001
+                    pass
+            if ai_txt:
+                summary_text = ai_txt
+
+        now = round(time.time(), 3)
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO daily_summaries (summary_date, summary, highlights_json, turn_count, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(summary_date) DO UPDATE SET
+                    summary = excluded.summary,
+                    highlights_json = excluded.highlights_json,
+                    turn_count = excluded.turn_count,
+                    updated_at = excluded.updated_at;
+                """,
+                (iso_day, summary_text, json.dumps(highlights), len(turns), now),
+            )
+        return {
+            "date": iso_day,
+            "summary": summary_text,
+            "highlights": highlights,
+            "turn_count": len(turns),
+            "updated_at": now,
+        }
+
+    def total_turns_count(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*) AS cnt FROM conversation_turns;").fetchone()
+        return int(row["cnt"]) if row else 0
+
     def clear_turns(self) -> None:
         """Delete short-term conversation_turns rows while preserving user_facts."""
         with self._lock, self._conn:
             self._conn.execute("DELETE FROM conversation_turns;")
+            self._conn.execute("DELETE FROM conversation_fts;")
 
     def close(self) -> None:
         """Close the underlying SQLite connection."""

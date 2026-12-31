@@ -1,12 +1,17 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { ShieldAlert, Check, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Check, ShieldAlert, X } from "lucide-react";
 import type { ConfirmationPrompt } from "@/hooks/useJarvisSocket";
+import { approvalLabel } from "@/lib/labels";
 
 export interface SafetyModalProps {
   confirmation: ConfirmationPrompt | null;
   onDecision: (requestId: string, approved: boolean) => void;
+}
+
+function formatValue(value: unknown): string {
+  return typeof value === "string" ? value : JSON.stringify(value, null, 2);
 }
 
 /**
@@ -14,14 +19,18 @@ export interface SafetyModalProps {
  */
 export function SafetyModal({ confirmation, onDecision }: SafetyModalProps) {
   const [remainingSec, setRemainingSec] = useState<number>(120);
+  const rejectRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     if (!confirmation) return;
-    setRemainingSec(confirmation.timeout_seconds || 120);
+    const total = confirmation.timeout_seconds || 120;
+    const deadline = Date.now() + total * 1000;
+    setRemainingSec(total);
+    rejectRef.current?.focus();
 
     const timer = window.setInterval(() => {
-      setRemainingSec((prev) => Math.max(0, prev - 1));
-    }, 1000);
+      setRemainingSec(Math.max(0, Math.ceil((deadline - Date.now()) / 1000)));
+    }, 500);
     return () => window.clearInterval(timer);
   }, [confirmation]);
 
@@ -44,72 +53,71 @@ export function SafetyModal({ confirmation, onDecision }: SafetyModalProps) {
 
   const totalSec = Math.max(1, confirmation.timeout_seconds || 120);
   const progressPct = Math.min(100, Math.max(0, (remainingSec / totalSec) * 100));
+  const args = Object.entries(confirmation.arguments);
 
   return (
-    <div className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-md p-4">
-      <div className="w-full max-w-lg rounded-2xl border border-hud-crimson/70 bg-[#120409]/95 p-6 shadow-hud-crimson">
-        <div className="flex items-center justify-between border-b border-hud-crimson/30 pb-3">
-          <div className="flex items-center gap-2.5">
-            <ShieldAlert className="h-6 w-6 text-hud-crimson animate-pulse" />
-            <div>
-              <span className="block font-mono text-[10px] uppercase tracking-widest text-rose-400">
-                SECURITY INTERCEPT // PRE_EXECUTION_CONFIRM
-              </span>
-              <h2 className="text-base font-bold text-white">
-                High-Risk Action Authorization Required
-              </h2>
+    <div className="pointer-events-auto fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-md">
+      <div
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="safety-title"
+        aria-describedby="safety-args"
+        className="animate-hud-drop flex max-h-[86vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-hud-crimson/70 bg-[#120409]/95 shadow-hud-crimson"
+      >
+        <div className="h-1 w-full bg-rose-950">
+          <div
+            className="h-full bg-gradient-to-r from-hud-crimson to-hud-amber transition-[width] duration-500 ease-linear"
+            style={{ width: `${progressPct}%` }}
+          />
+        </div>
+
+        <div className="flex items-start gap-3 px-6 pt-5">
+          <ShieldAlert className="mt-0.5 h-7 w-7 shrink-0 text-hud-crimson" />
+          <div>
+            <p className="text-sm text-rose-200">JARVIS needs your approval to</p>
+            <h2 id="safety-title" className="text-xl font-semibold text-white">
+              {approvalLabel(confirmation.tool_name)}
+            </h2>
+          </div>
+        </div>
+
+        <dl id="safety-args" className="mx-6 mt-4 min-h-0 space-y-3 overflow-y-auto rounded-xl bg-black/45 p-4">
+          {args.length === 0 && <dd className="text-sm text-slate-300">No extra details.</dd>}
+          {args.map(([key, value]) => (
+            <div key={key}>
+              <dt className="text-xs text-rose-200/80">{key.replace(/_/g, " ")}</dt>
+              <dd dir="auto" className="mt-0.5 whitespace-pre-wrap break-words font-code text-[13px] text-slate-100">
+                {formatValue(value)}
+              </dd>
             </div>
-          </div>
-          <span className="rounded-full border border-rose-500/40 bg-rose-950/60 px-2.5 py-1 font-mono text-xs font-semibold text-rose-300">
-            {remainingSec}s
-          </span>
-        </div>
+          ))}
+        </dl>
 
-        <div className="mt-4 space-y-3">
-          <div>
-            <span className="font-mono text-[11px] uppercase tracking-wider text-rose-300/80">
-              Tool Requested
-            </span>
-            <p className="mt-0.5 font-mono text-sm font-semibold text-hud-amber">
-              {confirmation.tool_name}
-            </p>
+        <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-5">
+          <p className="text-[13px] text-rose-200/90">
+            Rejected automatically in <span className="tabular-nums text-white">{remainingSec}s</span>
+          </p>
+          <div className="flex items-center gap-2">
+            <button
+              ref={rejectRef}
+              type="button"
+              onClick={() => onDecision(confirmation.request_id, false)}
+              title="Esc"
+              className="hud-btn !min-h-[42px] !border-rose-400/60 !px-5 !text-rose-100"
+            >
+              <X className="h-4 w-4" />
+              Reject
+            </button>
+            <button
+              type="button"
+              onClick={() => onDecision(confirmation.request_id, true)}
+              title="Ctrl + Enter"
+              className="hud-btn !min-h-[42px] !border-emerald-400/70 !bg-emerald-600/40 !px-5 !text-white hover:!bg-emerald-500/50"
+            >
+              <Check className="h-4 w-4" />
+              Approve
+            </button>
           </div>
-
-          <div>
-            <span className="font-mono text-[11px] uppercase tracking-wider text-rose-300/80">
-              Arguments Payload
-            </span>
-            <pre className="mt-1 max-h-44 overflow-auto rounded-xl border border-rose-500/25 bg-black/50 p-3 font-mono text-xs text-slate-200">
-              {JSON.stringify(confirmation.arguments, null, 2)}
-            </pre>
-          </div>
-
-          {/* Countdown bar */}
-          <div className="h-1.5 w-full overflow-hidden rounded-full bg-rose-950">
-            <div
-              className="h-full bg-gradient-to-r from-hud-crimson to-hud-amber transition-all duration-1000"
-              style={{ width: `${progressPct}%` }}
-            />
-          </div>
-        </div>
-
-        <div className="mt-5 flex items-center justify-end gap-3">
-          <button
-            type="button"
-            onClick={() => onDecision(confirmation.request_id, false)}
-            className="flex items-center gap-1.5 rounded-xl border border-rose-500/50 bg-rose-950/50 px-4 py-2 text-xs font-semibold uppercase tracking-wider text-rose-200 hover:bg-rose-900/70 transition"
-          >
-            <X className="h-4 w-4" />
-            Reject (Esc)
-          </button>
-          <button
-            type="button"
-            onClick={() => onDecision(confirmation.request_id, true)}
-            className="flex items-center gap-1.5 rounded-xl border border-emerald-400/60 bg-emerald-600/30 px-5 py-2 text-xs font-semibold uppercase tracking-wider text-emerald-200 hover:bg-emerald-500/40 shadow-hud-emerald transition"
-          >
-            <Check className="h-4 w-4" />
-            Approve (Ctrl+Enter)
-          </button>
         </div>
       </div>
     </div>

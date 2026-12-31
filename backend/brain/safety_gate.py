@@ -5,15 +5,60 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import re
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from backend.config import BUILTIN_HIGH_RISK_TOOLS
+
 logger = logging.getLogger(__name__)
 
 WsBroadcastFn = Callable[[str, dict[str, Any]], Awaitable[None] | None]
 TelegramNotifyFn = Callable[[dict[str, Any]], Awaitable[None] | None]
+
+
+# Files that run code when Windows opens them.
+_RUNNABLE_SUFFIXES = {
+    ".appref-ms", ".bat", ".cmd", ".com", ".cpl", ".exe", ".hta", ".inf", ".jar", ".js", ".jse",
+    ".lnk", ".msc", ".msi", ".msp", ".pif", ".ps1", ".psm1", ".py", ".pyw", ".reg", ".scr", ".sh",
+    ".url", ".vbe", ".vbs", ".wsf", ".wsh",
+}  # fmt: skip
+# Apps that run whatever file they are handed, whatever its extension.
+_SCRIPT_HOST_RE = re.compile(
+    r"\b(?:cmd|command prompt|powershell|pwsh|terminal|wt|bash|wsl|python\w*|py|node|deno|bun|ruby|perl|"
+    r"java\w*|wscript|cscript|mshta|rundll32|regsvr32|msiexec)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def opens_runnable_file(tool_name: str, tool_args: dict[str, Any] | None) -> bool:
+    """Return True when an "open" tool call would start a program or script rather than show a file."""
+    if not isinstance(tool_args, dict):
+        return False
+    if tool_name == "system_open_path":
+        raw_target = tool_args.get("path")
+    elif tool_name == "system_open_app":
+        raw_target = tool_args.get("target_path")
+    else:
+        return False
+
+    # Windows ignores trailing dots and spaces, so "run.bat. " still runs run.bat
+    target = str(raw_target or "").strip().strip("\"'").rstrip(" .")
+    if not target:
+        return False
+    try:
+        resolved = Path(target).expanduser().resolve()
+        if resolved.is_dir():
+            return False
+        suffixes = {Path(target).suffix.lower(), resolved.suffix.lower()}
+    except (OSError, ValueError):
+        return True
+    if suffixes & _RUNNABLE_SUFFIXES:
+        return True
+    app_name = re.sub(r"[_\-.]+", " ", str(tool_args.get("app_name") or ""))
+    return tool_name == "system_open_app" and bool(_SCRIPT_HOST_RE.search(app_name))
 
 
 class PreExecutionSafetyGate:
@@ -25,7 +70,9 @@ class PreExecutionSafetyGate:
         timeout_sec: int = 120,
         allowlisted_folders: Sequence[Path | str] | None = None,
     ) -> None:
-        self.high_risk_tools: set[str] = {t.strip() for t in high_risk_tools if t.strip()}
+        self.high_risk_tools: set[str] = set(BUILTIN_HIGH_RISK_TOOLS) | {
+            t.strip() for t in high_risk_tools if t.strip()
+        }
         self.timeout_sec = int(timeout_sec)
         self.allowlisted_folders: list[Path] = [
             Path(p).expanduser().resolve() for p in (allowlisted_folders or [])
@@ -55,6 +102,8 @@ class PreExecutionSafetyGate:
         tool_args: dict[str, Any] | None = None,
     ) -> bool:
         """Return True when `tool_name` requires user approval before execution."""
+        if opens_runnable_file(tool_name, tool_args):
+            return True
         if tool_name not in self.high_risk_tools:
             return False
         if tool_name == "write_file" and isinstance(tool_args, dict):

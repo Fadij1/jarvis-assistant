@@ -19,27 +19,31 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { Code2, BarChart3, GitBranch, Sparkles, X } from "lucide-react";
 import type { VisualCanvasPayload } from "@/hooks/useJarvisSocket";
 
 export interface VisualCanvasProps {
   canvas: VisualCanvasPayload;
-  open: boolean;
-  onClose: () => void;
 }
+
+const AXIS_COLOR = "#7dd3fc";
+const TOOLTIP_STYLE = {
+  backgroundColor: "#041022",
+  borderColor: "rgba(0,240,255,0.4)",
+  borderRadius: "10px",
+};
 
 /**
  * Dynamic Visual Explanation Canvas rendering Mermaid.js diagrams, Recharts charts,
  * DOMPurify-sanitized SVG animations, and syntax-colored code diffs.
  */
-export function VisualCanvas({ canvas, open, onClose }: VisualCanvasProps) {
+export function VisualCanvas({ canvas }: VisualCanvasProps) {
   const mermaidUid = useId().replace(/:/g, "");
   const [mermaidSvg, setMermaidSvg] = useState<string>("");
   const [mermaidError, setMermaidError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    if (!open || canvas.mode !== "MERMAID" || !canvas.mermaid_code) {
+    if (canvas.mode !== "MERMAID" || !canvas.mermaid_code) {
       setMermaidSvg("");
       setMermaidError(null);
       return;
@@ -50,9 +54,11 @@ export function VisualCanvas({ canvas, open, onClose }: VisualCanvasProps) {
         const mermaid = (await import("mermaid")).default;
         mermaid.initialize({
           startOnLoad: false,
-          theme: "dark",
-          securityLevel: "loose",
+          theme: "base", // the only theme that honours custom colours
+          securityLevel: "strict", // diagram text can come from web pages, so no scripts or script links
           themeVariables: {
+            darkMode: true,
+            fontFamily: "Bahnschrift, Segoe UI, sans-serif",
             primaryColor: "#082038",
             primaryTextColor: "#e2f8ff",
             primaryBorderColor: "#00f0ff",
@@ -78,9 +84,9 @@ export function VisualCanvas({ canvas, open, onClose }: VisualCanvasProps) {
     return () => {
       cancelled = true;
     };
-  }, [open, canvas.mode, canvas.mermaid_code, mermaidUid]);
+  }, [canvas.mode, canvas.mermaid_code, mermaidUid]);
 
-  if (!open || canvas.mode === "NONE") {
+  if (canvas.mode === "NONE") {
     return null;
   }
 
@@ -90,35 +96,7 @@ export function VisualCanvas({ canvas, open, onClose }: VisualCanvasProps) {
     : [{ key: "value", color: "#00f0ff" }];
 
   return (
-    <aside className="pointer-events-auto w-[540px] max-w-[92vw] h-[720px] max-h-[78vh] flex flex-col rounded-2xl border border-hud-cyan/40 bg-[#040d1a]/90 backdrop-blur-2xl shadow-hud-cyan overflow-hidden transition-all duration-300">
-      {/* Header */}
-      <div className="flex items-center justify-between border-b border-hud-cyan/25 px-5 py-3.5 bg-hud-cyan/5">
-        <div className="flex items-center gap-2.5">
-          {canvas.mode === "MERMAID" && <GitBranch className="h-4 w-4 text-hud-cyan" />}
-          {canvas.mode === "RECHARTS" && <BarChart3 className="h-4 w-4 text-hud-cyan" />}
-          {canvas.mode === "SVG_ANIMATION" && <Sparkles className="h-4 w-4 text-hud-cyan" />}
-          {canvas.mode === "CODE_DIFF" && <Code2 className="h-4 w-4 text-hud-cyan" />}
-          <div>
-            <span className="block font-mono text-[10px] uppercase tracking-widest text-hud-cyan/80">
-              HOLOGRAPHIC CANVAS // {canvas.mode}
-            </span>
-            <h3 className="text-sm font-semibold text-slate-100">
-              {canvas.title || "Visual Telemetry & Architecture"}
-            </h3>
-          </div>
-        </div>
-        <button
-          type="button"
-          onClick={onClose}
-          className="rounded-lg border border-hud-cyan/25 p-1.5 text-slate-300 hover:bg-hud-cyan/15 hover:text-white transition"
-          title="Close Visual Canvas"
-        >
-          <X className="h-4 w-4" />
-        </button>
-      </div>
-
-      {/* Body */}
-      <div className="flex-1 overflow-auto p-5">
+    <div className="min-h-0 flex-1 overflow-auto">
         {canvas.mode === "MERMAID" && (
           <div className="flex h-full flex-col items-center justify-center">
             {mermaidError ? (
@@ -132,7 +110,7 @@ export function VisualCanvas({ canvas, open, onClose }: VisualCanvasProps) {
               />
             ) : (
               <p className="font-mono text-xs text-hud-cyan animate-pulse">
-                Rendering holographic Mermaid topology...
+                Drawing the diagram
               </p>
             )}
           </div>
@@ -144,15 +122,9 @@ export function VisualCanvas({ canvas, open, onClose }: VisualCanvasProps) {
               {chartData.type === "bar" ? (
                 <BarChart data={chartData.data}>
                   <CartesianGrid strokeDasharray="3 3" stroke="rgba(0,240,255,0.12)" />
-                  <XAxis dataKey={chartData.x_key || "name"} stroke="#7dd3fc" fontSize={12} />
-                  <YAxis stroke="#7dd3fc" fontSize={12} />
-                  <Tooltip
-                    contentStyle={{
-                      backgroundColor: "#041022",
-                      borderColor: "rgba(0,240,255,0.4)",
-                      borderRadius: "10px",
-                    }}
-                  />
+                  <XAxis dataKey={chartData.x_key || "name"} stroke={AXIS_COLOR} fontSize={12} />
+                  <YAxis stroke={AXIS_COLOR} fontSize={12} />
+                  <Tooltip contentStyle={TOOLTIP_STYLE} />
                   {seriesList.map((s) => (
                     <Bar key={s.key} dataKey={s.key} fill={s.color || "#00f0ff"} radius={[4, 4, 0, 0]} />
                   ))}
@@ -160,15 +132,9 @@ export function VisualCanvas({ canvas, open, onClose }: VisualCanvasProps) {
               ) : chartData.type === "line" ? (
                 <LineChart data={chartData.data}>
                   <CartesianGrid strokeDasharray="3 3" stroke="rgba(0,240,255,0.12)" />
-                  <XAxis dataKey={chartData.x_key || "name"} stroke="#7dd3fc" fontSize={12} />
-                  <YAxis stroke="#7dd3fc" fontSize={12} />
-                  <Tooltip
-                    contentStyle={{
-                      backgroundColor: "#041022",
-                      borderColor: "rgba(0,240,255,0.4)",
-                      borderRadius: "10px",
-                    }}
-                  />
+                  <XAxis dataKey={chartData.x_key || "name"} stroke={AXIS_COLOR} fontSize={12} />
+                  <YAxis stroke={AXIS_COLOR} fontSize={12} />
+                  <Tooltip contentStyle={TOOLTIP_STYLE} />
                   {seriesList.map((s) => (
                     <Line
                       key={s.key}
@@ -183,14 +149,8 @@ export function VisualCanvas({ canvas, open, onClose }: VisualCanvasProps) {
               ) : chartData.type === "radar" ? (
                 <RadarChart data={chartData.data}>
                   <PolarGrid stroke="rgba(0,240,255,0.2)" />
-                  <PolarAngleAxis dataKey={chartData.x_key || "name"} stroke="#7dd3fc" fontSize={12} />
-                  <Tooltip
-                    contentStyle={{
-                      backgroundColor: "#041022",
-                      borderColor: "rgba(0,240,255,0.4)",
-                      borderRadius: "10px",
-                    }}
-                  />
+                  <PolarAngleAxis dataKey={chartData.x_key || "name"} stroke={AXIS_COLOR} fontSize={12} />
+                  <Tooltip contentStyle={TOOLTIP_STYLE} />
                   {seriesList.map((s) => (
                     <Radar
                       key={s.key}
@@ -205,15 +165,9 @@ export function VisualCanvas({ canvas, open, onClose }: VisualCanvasProps) {
               ) : (
                 <AreaChart data={chartData.data}>
                   <CartesianGrid strokeDasharray="3 3" stroke="rgba(0,240,255,0.12)" />
-                  <XAxis dataKey={chartData.x_key || "name"} stroke="#7dd3fc" fontSize={12} />
-                  <YAxis stroke="#7dd3fc" fontSize={12} />
-                  <Tooltip
-                    contentStyle={{
-                      backgroundColor: "#041022",
-                      borderColor: "rgba(0,240,255,0.4)",
-                      borderRadius: "10px",
-                    }}
-                  />
+                  <XAxis dataKey={chartData.x_key || "name"} stroke={AXIS_COLOR} fontSize={12} />
+                  <YAxis stroke={AXIS_COLOR} fontSize={12} />
+                  <Tooltip contentStyle={TOOLTIP_STYLE} />
                   {seriesList.map((s) => (
                     <Area
                       key={s.key}
@@ -260,7 +214,6 @@ export function VisualCanvas({ canvas, open, onClose }: VisualCanvasProps) {
             })}
           </div>
         )}
-      </div>
-    </aside>
+    </div>
   );
 }

@@ -17,6 +17,27 @@ _PLACEHOLDER_PREFIXES = ("your_",)
 _PLACEHOLDER_EXACT = {"123456789"}
 
 
+# Tools that always need the user's approval. HIGH_RISK_TOOLS in .env can add to this list, but
+# PreExecutionSafetyGate never lets it remove one, so an outdated .env can't switch approvals off.
+BUILTIN_HIGH_RISK_TOOLS: tuple[str, ...] = (
+    "send_email",
+    "reply_email",
+    "whatsapp_send_message",
+    "whatsapp_send_file",
+    "whatsapp_send_audio_message",
+    "delete_file",
+    "move_file",
+    "write_file",
+    "antigravity_run_command",
+    "system_lock_screen",
+    "system_run_command",
+    "system_install_software",
+    "files_apply_organization",
+    "code_install_dependencies",
+    "code_deploy_app",
+)
+
+
 def is_secret_configured(value: str | int | None) -> bool:
     """Return True when a credential/token value is non-empty and not a template placeholder."""
     if value is None:
@@ -113,19 +134,7 @@ class Settings(BaseSettings):
         ]
     )
     HIGH_RISK_TOOLS: Annotated[list[str], NoDecode] = Field(
-        default_factory=lambda: [
-            "send_email",
-            "reply_email",
-            "whatsapp_send_message",
-            "whatsapp_send_file",
-            "whatsapp_send_audio_message",
-            "delete_file",
-            "move_file",
-            "write_file",
-            "antigravity_run_command",
-            "system_lock_screen",
-            "system_run_command",
-        ]
+        default_factory=lambda: list(BUILTIN_HIGH_RISK_TOOLS)
     )
     CONFIRMATION_TIMEOUT_SECONDS: int = Field(default=120, ge=5, le=600)
 
@@ -146,6 +155,10 @@ class Settings(BaseSettings):
         "C:/Users/fadij/AppData/Local/Programs/Antigravity IDE/bin/antigravity-ide.cmd"
     )
     ANTIGRAVITY_CLI_PATH: Path = Path("C:/Users/fadij/AppData/Local/agy/bin/agy.exe")
+
+    # Desktop Browsers (optional explicit executable overrides)
+    EDGE_BIN_PATH: Path | None = None
+    CHROME_BIN_PATH: Path | None = None
     ANTIGRAVITY_LOG_DIR: Path = Path("C:/Users/fadij/AppData/Roaming/Antigravity IDE/logs")
     ANTIGRAVITY_STATE_DB_PATH: Path = Path(
         "C:/Users/fadij/AppData/Roaming/Antigravity IDE/User/globalStorage/state.vscdb"
@@ -208,6 +221,16 @@ class Settings(BaseSettings):
     def _expand_path(cls, value: Any) -> Path:
         return Path(str(value)).expanduser()
 
+    @field_validator("EDGE_BIN_PATH", "CHROME_BIN_PATH", mode="before")
+    @classmethod
+    def _expand_optional_path(cls, value: Any) -> Path | None:
+        if value is None:
+            return None
+        text = str(value).strip().strip('"').strip("'")
+        if not text:
+            return None
+        return Path(text).expanduser()
+
     @field_validator("TELEGRAM_ALLOWED_CHAT_ID", mode="before")
     @classmethod
     def _parse_optional_chat_id(cls, value: Any) -> int | None:
@@ -264,11 +287,13 @@ class Settings(BaseSettings):
             "gemini_configured": is_secret_configured(self.GEMINI_API_KEY),
             "telegram_enabled": self.telegram_enabled,
             "allowlisted_folders": [str(p) for p in self.ALLOWLISTED_FOLDERS],
-            "high_risk_tools": list(self.HIGH_RISK_TOOLS),
+            "high_risk_tools": sorted({*BUILTIN_HIGH_RISK_TOOLS, *self.HIGH_RISK_TOOLS}),
             "memory_db_path": str(self.MEMORY_DB_PATH),
             "antigravity_bin_path": str(self.ANTIGRAVITY_BIN_PATH),
             "antigravity_cli_path": str(self.ANTIGRAVITY_CLI_PATH),
             "antigravity_new_project_root": str(self.ANTIGRAVITY_NEW_PROJECT_ROOT),
+            "edge_bin_path": str(self.EDGE_BIN_PATH) if self.EDGE_BIN_PATH else None,
+            "chrome_bin_path": str(self.CHROME_BIN_PATH) if self.CHROME_BIN_PATH else None,
         }
 
 

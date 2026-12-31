@@ -6,15 +6,11 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Cpu,
   FileCode2,
   FolderGit2,
-  Link2,
-  ListChecks,
   Loader2,
-  Power,
-  Sparkles,
 } from "lucide-react";
+import { formatSeconds } from "@/lib/labels";
 import type { AntigravitySessionPayload, AntigravityTaskItem } from "@/hooks/useJarvisSocket";
 
 export interface AntigravityTaskPanelProps {
@@ -50,34 +46,21 @@ export function AntigravityTaskPanel({ session, onCloseSession }: AntigravityTas
   const hasRunning = runningCount > 0;
   const allComplete = totalCount > 0 && completedCount === totalCount && !hasRunning;
 
-  const borderGlowClass = hasRunning
-    ? "border-hud-amber/50 shadow-hud-amber"
-    : allComplete
-      ? "border-hud-emerald/55 shadow-hud-emerald"
-      : "border-hud-cyan/45 shadow-hud-cyan";
+  const accent = hasRunning ? "#ffaa00" : errorCount > 0 ? "#ff3344" : allComplete ? "#00ff88" : "#00f0ff";
 
   const statusLabel = hasRunning
-    ? `EXECUTING (${runningCount})`
-    : allComplete
-      ? "ALL TASKS COMPLETE"
-      : errorCount > 0
-        ? "ATTENTION NEEDED"
-        : "SESSION ARMED";
-
-  const statusDotClass = hasRunning
-    ? "bg-hud-amber animate-ping"
-    : allComplete
-      ? "bg-hud-emerald"
-      : errorCount > 0
-        ? "bg-hud-crimson"
-        : "bg-hud-cyan animate-pulse";
-
-  const shortConvId = session.conversation_id ? session.conversation_id.slice(0, 8) : "";
+    ? "Working"
+    : errorCount > 0
+      ? "Needs attention"
+      : allComplete
+        ? "All done"
+        : "Ready";
 
   return (
     <aside
       aria-label="Antigravity Active Session Checklist"
-      className={`pointer-events-auto animate-hud-slide-left w-[360px] max-w-[88vw] max-h-[66vh] flex flex-col rounded-2xl border bg-[#040d1a]/88 backdrop-blur-2xl overflow-hidden transition-all duration-500 ${borderGlowClass}`}
+      className="hud-glass animate-hud-slide-left pointer-events-auto flex max-h-[58vh] w-[320px] max-w-[88vw] flex-col overflow-hidden rounded-2xl"
+      style={{ ["--accent" as string]: accent }}
     >
       {/* Top animated progress hairline */}
       <div className="relative h-1 w-full bg-slate-900/90 overflow-hidden">
@@ -97,98 +80,41 @@ export function AntigravityTaskPanel({ session, onCloseSession }: AntigravityTas
       </div>
 
       {/* Header */}
-      <div className="flex items-start justify-between gap-2 border-b border-hud-cyan/20 bg-hud-cyan/[0.04] px-4 py-3">
+      <div className="flex items-start justify-between gap-2 px-4 pb-2 pt-3">
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
-            <span className="relative flex h-2 w-2">
-              <span className={`absolute inline-flex h-full w-full rounded-full opacity-75 ${statusDotClass}`} />
-              <span
-                className={`relative inline-flex h-2 w-2 rounded-full ${
-                  hasRunning
-                    ? "bg-hud-amber"
-                    : allComplete
-                      ? "bg-hud-emerald"
-                      : errorCount > 0
-                        ? "bg-hud-crimson"
-                        : "bg-hud-cyan"
-                }`}
-              />
-            </span>
-            <span className="font-mono text-[10px] font-semibold uppercase tracking-widest text-hud-cyan/90">
-              ANTIGRAVITY // {statusLabel}
-            </span>
-          </div>
-
-          <div className="mt-1 flex items-center gap-1.5">
-            <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-cyan-300" />
-            <h3 className="truncate text-sm font-semibold text-white" title={session.workspace_path || session.project_name}>
-              {session.project_name || "Active Workspace"}
-            </h3>
-          </div>
-
-          {/* Model, Effort & Session Pills */}
-          <div className="mt-2 flex flex-wrap items-center gap-1.5">
-            {session.model ? (
-              <span className="inline-flex items-center gap-1 rounded-md border border-hud-cyan/35 bg-hud-cyan/10 px-2 py-0.5 font-mono text-[10px] text-cyan-200">
-                <Cpu className="h-2.5 w-2.5 text-hud-cyan" />
-                {session.model}
-              </span>
-            ) : (
-              <span className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900/70 px-2 py-0.5 font-mono text-[10px] text-slate-400">
-                Model pending
-              </span>
-            )}
-
-            {session.effort && (
-              <span className="rounded-md border border-amber-400/35 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] uppercase text-amber-200">
-                {session.effort}
-              </span>
-            )}
-
-            {shortConvId && (
-              <span
-                className="inline-flex items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300"
-                title={`Active Antigravity session ID: ${session.conversation_id}`}
-              >
-                <Link2 className="h-2.5 w-2.5" />
-                #{shortConvId}
-              </span>
-            )}
-          </div>
+          <h3
+            className="flex items-center gap-2 text-[15px] font-semibold text-white"
+            title={session.workspace_path || session.project_name}
+          >
+            <FolderGit2 className="h-4 w-4 shrink-0" style={{ color: accent }} />
+            <span className="truncate">{session.project_name || "Antigravity project"}</span>
+          </h3>
+          <p className="mt-0.5 text-[13px]" style={{ color: accent }}>
+            {statusLabel}
+            {totalCount > 0 ? `, ${completedCount} of ${totalCount} done` : ""}
+          </p>
+          <p className="mt-0.5 text-xs text-slate-400">
+            Antigravity{session.model ? ` with ${session.model}` : ""}
+            {session.effort ? `, ${session.effort} effort` : ""}
+          </p>
         </div>
 
         <button
           type="button"
           onClick={onCloseSession}
-          className="flex items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2 py-1 font-mono text-[10px] font-semibold text-rose-200 hover:border-rose-400/70 hover:bg-rose-500/25 hover:text-white transition"
-          title="Close Antigravity Session & Hide Checklist"
+          className="hud-btn"
+          title="Close this project and hide its task list. Your files stay as they are."
         >
-          <Power className="h-3 w-3" />
-          END
+          End
         </button>
-      </div>
-
-      {/* Checklist Progress Counter */}
-      <div className="flex items-center justify-between border-b border-white/5 px-4 py-2 font-mono text-[11px] text-slate-300">
-        <div className="flex items-center gap-1.5">
-          <ListChecks className="h-3.5 w-3.5 text-hud-cyan" />
-          <span>TASK CHECKLIST</span>
-        </div>
-        <span className={allComplete ? "text-emerald-300 font-semibold" : "text-hud-cyan"}>
-          {completedCount}/{totalCount} DONE
-        </span>
       </div>
 
       {/* Scrollable Checklist Items */}
       <div className="flex-1 overflow-y-auto px-3 py-2.5 space-y-2">
         {totalCount === 0 ? (
-          <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-hud-cyan/25 bg-hud-cyan/[0.03] px-4 py-6 text-center">
-            <Sparkles className="h-5 w-5 text-hud-cyan/80 mb-2 animate-pulse" />
-            <p className="text-xs font-medium text-slate-200">Workspace ready, Sir.</p>
-            <p className="mt-1 text-[11px] text-slate-400 leading-relaxed">
-              Every task you ask J.A.R.V.I.S. to send to Antigravity will track live right here.
-            </p>
-          </div>
+          <p className="px-1 py-2 text-[13px] leading-relaxed text-slate-300">
+            Tell JARVIS what to build. Each task shows up here.
+          </p>
         ) : (
           tasks.map((task, idx) => {
             const st = String(task.status || "RUNNING").toUpperCase();
@@ -201,7 +127,7 @@ export function AntigravityTaskPanel({ session, onCloseSession }: AntigravityTas
             return (
               <div
                 key={task.task_id || `${idx}-${task.title}`}
-                className={`animate-hud-item rounded-xl border px-3 py-2.5 transition-all duration-300 ${
+                className={`rounded-xl border px-3 py-2.5 transition-colors duration-300 ${
                   isRunning
                     ? "border-hud-amber/45 bg-amber-500/[0.07]"
                     : isDone
@@ -231,7 +157,7 @@ export function AntigravityTaskPanel({ session, onCloseSession }: AntigravityTas
                   <div className="min-w-0 flex-1">
                     <div className="flex items-start justify-between gap-2">
                       <p
-                        className={`text-xs leading-snug line-clamp-2 ${
+                        className={`text-[13px] leading-snug line-clamp-2 ${
                           isDone ? "text-emerald-100" : isErr ? "text-rose-200" : "text-slate-100"
                         }`}
                       >
@@ -244,7 +170,7 @@ export function AntigravityTaskPanel({ session, onCloseSession }: AntigravityTas
                       )}
                     </div>
 
-                    <div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs">
                       <span
                         className={
                           isRunning
@@ -256,10 +182,10 @@ export function AntigravityTaskPanel({ session, onCloseSession }: AntigravityTas
                                 : "text-slate-400"
                         }
                       >
-                        {isRunning ? "Working..." : isDone ? "Completed" : isErr ? "Failed" : st}
+                        {isRunning ? "Working" : isDone ? "Completed" : isErr ? "Failed" : st}
                       </span>
                       {typeof task.duration_seconds === "number" && task.duration_seconds > 0 && (
-                        <span className="text-slate-400">• {task.duration_seconds.toFixed(1)}s</span>
+                        <span className="text-slate-400">in {formatSeconds(task.duration_seconds)}</span>
                       )}
                       {task.changed_files && task.changed_files.length > 0 && (
                         <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.2 text-emerald-300">
@@ -271,7 +197,7 @@ export function AntigravityTaskPanel({ session, onCloseSession }: AntigravityTas
 
                     {/* Expandable summary & modified files */}
                     {isExpanded && hasDetails && (
-                      <div className="mt-2 border-t border-white/10 pt-2 text-[11px] text-slate-300 space-y-1.5">
+                      <div className="mt-2 border-t border-white/10 pt-2 text-[13px] text-slate-300 space-y-1.5">
                         {task.summary && (
                           <p className="leading-relaxed text-slate-200 line-clamp-5">{task.summary}</p>
                         )}
@@ -280,13 +206,13 @@ export function AntigravityTaskPanel({ session, onCloseSession }: AntigravityTas
                             {task.changed_files.slice(0, 4).map((f) => (
                               <span
                                 key={f}
-                                className="rounded bg-slate-900/90 border border-hud-cyan/20 px-1.5 py-0.5 font-mono text-[9px] text-cyan-200 truncate max-w-[240px]"
+                                className="rounded bg-slate-900/90 border border-hud-cyan/20 px-1.5 py-0.5 font-code text-xs text-cyan-200 truncate max-w-[240px]"
                               >
                                 {f}
                               </span>
                             ))}
                             {task.changed_files.length > 4 && (
-                              <span className="font-mono text-[9px] text-slate-400">
+                              <span className="text-xs text-slate-400">
                                 +{task.changed_files.length - 4} more
                               </span>
                             )}
@@ -300,12 +226,6 @@ export function AntigravityTaskPanel({ session, onCloseSession }: AntigravityTas
             );
           })
         )}
-      </div>
-
-      {/* Footer Micro-Status */}
-      <div className="flex items-center justify-between border-t border-hud-cyan/15 bg-black/25 px-4 py-2 font-mono text-[10px] text-slate-400">
-        <span>Silent sync active</span>
-        <span className="text-emerald-300/80">Good news spoken aloud</span>
       </div>
     </aside>
   );

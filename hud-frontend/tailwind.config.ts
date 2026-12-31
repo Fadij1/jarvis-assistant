@@ -19,6 +19,9 @@ const config: Config = {
           gold: "#ffcc33",
         },
       },
+      fontFamily: {
+        code: ["var(--font-code)"],
+      },
       boxShadow: {
         "hud-cyan": "0 0 24px rgba(0, 240, 255, 0.28), inset 0 0 12px rgba(0, 240, 255, 0.12)",
         "hud-amber": "0 0 24px rgba(255, 170, 0, 0.28), inset 0 0 12px rgba(255, 170, 0, 0.12)",

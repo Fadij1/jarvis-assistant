@@ -8,7 +8,7 @@ export interface FrequencyBands {
   highFreqEnergy: number;
 }
 
-export interface AudioAnalyzerController extends FrequencyBands {
+export interface AudioAnalyzerController {
   isPlaying: boolean;
   audioUnlocked: boolean;
   unlockAudio: () => Promise<void>;
@@ -16,6 +16,8 @@ export interface AudioAnalyzerController extends FrequencyBands {
   flushAudioStream: () => void;
   stopAudio: () => void;
   getFrequencyBands: () => FrequencyBands;
+  /** Live FFT magnitudes (0-255) while speech is playing, otherwise null. */
+  getSpectrum: () => Uint8Array | null;
   getPlaybackElapsedMs: () => number;
 }
 
@@ -64,12 +66,11 @@ export function useAudioAnalyzer(): AudioAnalyzerController {
   const streamOriginTimeRef = useRef<number | null>(null);
   const pendingBytesRef = useRef<Uint8Array[]>([]);
   const decodeQueueRef = useRef<Promise<void>>(Promise.resolve());
+  // Bumped by stopAudio() so chunks still waiting to decode are dropped instead of played.
+  const playbackGenRef = useRef<number>(0);
+  // Set when a reply has fully arrived, so the next chunk starts a new caption timeline.
+  const nextChunkStartsStreamRef = useRef<boolean>(true);
 
-  const [bands, setBands] = useState<FrequencyBands>({
-    subBassEnergy: 0,
-    vocalMidEnergy: 0,
-    highFreqEnergy: 0,
-  });
   const [isPlaying, setIsPlaying] = useState(false);
   const [audioUnlocked, setAudioUnlocked] = useState(false);
 
@@ -140,10 +141,9 @@ export function useAudioAnalyzer(): AudioAnalyzerController {
 
       const now = ctx.currentTime;
       const startAt = Math.max(now + 0.01, nextStartTimeRef.current);
-      if (streamOriginTimeRef.current === null || activeSourcesRef.current.size === 0) {
-        if (streamOriginTimeRef.current === null) {
-          streamOriginTimeRef.current = startAt;
-        }
+      if (streamOriginTimeRef.current === null || nextChunkStartsStreamRef.current) {
+        streamOriginTimeRef.current = startAt;
+        nextChunkStartsStreamRef.current = false;
       }
       nextStartTimeRef.current = startAt + buffer.duration;
 
@@ -162,7 +162,7 @@ export function useAudioAnalyzer(): AudioAnalyzerController {
   );
 
   const tryDecodeBytes = useCallback(
-    async (bytes: Uint8Array, forceFlush: boolean) => {
+    async (bytes: Uint8Array, forceFlush: boolean, gen: number) => {
       const pair = ensureAudioContext();
       if (!pair || bytes.byteLength === 0) return;
       const { ctx } = pair;
@@ -171,9 +171,10 @@ export function useAudioAnalyzer(): AudioAnalyzerController {
       new Uint8Array(copy).set(bytes);
       try {
         const audioBuffer = await ctx.decodeAudioData(copy);
+        if (gen !== playbackGenRef.current) return;
         scheduleBuffer(audioBuffer);
       } catch {
-        if (!forceFlush) {
+        if (!forceFlush && gen === playbackGenRef.current) {
           pendingBytesRef.current.push(bytes);
         }
       }
@@ -185,13 +186,15 @@ export function useAudioAnalyzer(): AudioAnalyzerController {
     (audioB64: string, _format = "mp3") => {
       if (!audioB64) return;
       const chunkBytes = base64ToUint8Array(audioB64);
+      const gen = playbackGenRef.current;
       decodeQueueRef.current = decodeQueueRef.current.then(async () => {
+        if (gen !== playbackGenRef.current) return;
         if (pendingBytesRef.current.length > 0) {
           const combined = concatUint8Arrays([...pendingBytesRef.current, chunkBytes]);
           pendingBytesRef.current = [];
-          await tryDecodeBytes(combined, false);
+          await tryDecodeBytes(combined, false, gen);
         } else {
-          await tryDecodeBytes(chunkBytes, false);
+          await tryDecodeBytes(chunkBytes, false, gen);
         }
       });
     },
@@ -199,15 +202,22 @@ export function useAudioAnalyzer(): AudioAnalyzerController {
   );
 
   const flushAudioStream = useCallback(() => {
+    const gen = playbackGenRef.current;
     decodeQueueRef.current = decodeQueueRef.current.then(async () => {
-      if (pendingBytesRef.current.length === 0) return;
-      const combined = concatUint8Arrays(pendingBytesRef.current);
-      pendingBytesRef.current = [];
-      await tryDecodeBytes(combined, true);
+      if (gen !== playbackGenRef.current) return;
+      if (pendingBytesRef.current.length > 0) {
+        const combined = concatUint8Arrays(pendingBytesRef.current);
+        pendingBytesRef.current = [];
+        await tryDecodeBytes(combined, true, gen);
+        if (activeSourcesRef.current.size === 0) setIsPlaying(false);
+      }
+      nextChunkStartsStreamRef.current = true;
     });
   }, [tryDecodeBytes]);
 
   const stopAudio = useCallback(() => {
+    playbackGenRef.current += 1;
+    nextChunkStartsStreamRef.current = true;
     pendingBytesRef.current = [];
     for (const src of Array.from(activeSourcesRef.current)) {
       try {
@@ -221,7 +231,6 @@ export function useAudioAnalyzer(): AudioAnalyzerController {
     nextStartTimeRef.current = 0;
     streamOriginTimeRef.current = null;
     setIsPlaying(false);
-    setBands({ subBassEnergy: 0, vocalMidEnergy: 0, highFreqEnergy: 0 });
   }, []);
 
   const getFrequencyBands = useCallback((): FrequencyBands => {
@@ -238,6 +247,14 @@ export function useAudioAnalyzer(): AudioAnalyzerController {
     };
   }, []);
 
+  const getSpectrum = useCallback((): Uint8Array | null => {
+    const analyser = analyserRef.current;
+    const freqData = freqDataRef.current;
+    if (!analyser || !freqData || activeSourcesRef.current.size === 0) return null;
+    analyser.getByteFrequencyData(freqData);
+    return freqData;
+  }, []);
+
   const getPlaybackElapsedMs = useCallback((): number => {
     const ctx = audioCtxRef.current;
     const origin = streamOriginTimeRef.current;
@@ -245,32 +262,7 @@ export function useAudioAnalyzer(): AudioAnalyzerController {
     return Math.max(0, (ctx.currentTime - origin) * 1000);
   }, []);
 
-  useEffect(() => {
-    let rafId = 0;
-    let lastUpdate = 0;
-
-    const tick = (now: number) => {
-      if (now - lastUpdate >= 33) {
-        lastUpdate = now;
-        if (activeSourcesRef.current.size > 0) {
-          setBands(getFrequencyBands());
-        } else {
-          setBands((prev) =>
-            prev.subBassEnergy === 0 && prev.vocalMidEnergy === 0 && prev.highFreqEnergy === 0
-              ? prev
-              : { subBassEnergy: 0, vocalMidEnergy: 0, highFreqEnergy: 0 }
-          );
-        }
-      }
-      rafId = window.requestAnimationFrame(tick);
-    };
-
-    rafId = window.requestAnimationFrame(tick);
-    return () => window.cancelAnimationFrame(rafId);
-  }, [getFrequencyBands]);
-
   return {
-    ...bands,
     isPlaying,
     audioUnlocked,
     unlockAudio,
@@ -278,6 +270,7 @@ export function useAudioAnalyzer(): AudioAnalyzerController {
     flushAudioStream,
     stopAudio,
     getFrequencyBands,
+    getSpectrum,
     getPlaybackElapsedMs,
   };
 }

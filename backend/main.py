@@ -7,16 +7,22 @@ import collections
 import contextlib
 import json
 import logging
+import os
 import queue
 import re
+import subprocess
 import threading
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 import numpy as np
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from backend.audio.mic_stream import MicStream
@@ -26,9 +32,10 @@ from backend.audio.wake_word import WakeWordAndVADEngine
 from backend.brain.memory import ConversationMemory, PersistentMemoryStore
 from backend.brain.router import HybridBrainRouter
 from backend.brain.safety_gate import PreExecutionSafetyGate
+from backend.brain.session_tracker import explain_failure
 from backend.brain.vram_guard import VRAMGuard
 from backend.bridges.telegram_bot import TelegramBridge
-from backend.config import Settings, get_settings
+from backend.config import REPO_ROOT, Settings, get_settings
 from backend.mcp_client.manager import MCPClientPool
 from backend.state_machine import AssistantState, EventType, JarvisStateMachine, StateEventEnvelope
 
@@ -51,6 +58,20 @@ def extract_command_after_wake(text: str) -> tuple[bool, str]:
         return False, ""
     remainder = _WAKE_KEYWORD_RE.sub("", clean, count=1).lstrip(" ,.?!؟:-،\t\n").rstrip(" ,،\t\n")
     return True, remainder
+
+
+_WAKE_FILLERS = {"hey", "hi", "ok", "okay", "yo", "يا"}
+
+# How long after a bare "Hey Jarvis" the next sentence still counts as the question
+_BARE_WAKE_WINDOW_SEC = 10.0
+# Longer than the wake engine's own 2.5 second wait for speech to start
+_LISTEN_PATIENCE_SEC = 4.0
+
+
+def is_bare_wake(text: str) -> bool:
+    """Return True when the user only called JARVIS ("Hey, Jarvis.") and hasn't asked anything yet."""
+    words = re.findall(r"\w+", _WAKE_KEYWORD_RE.sub(" ", text).lower())
+    return all(word in _WAKE_FILLERS for word in words)
 
 
 class MuteRequest(BaseModel):
@@ -166,6 +187,14 @@ class JarvisOrchestrator:
         self._conversation_expires_at: float = 0.0
         self._last_spoken_text: str = ""
         self._last_spoken_until: float = 0.0
+        self._bare_wake_at: float = 0.0
+        self._utterances_in_flight = 0
+        self._listen_epoch = 0
+        self._due_reminders: collections.deque[str] = collections.deque()
+        self._announced_reminders: set[str] = set()
+        self._voice_problem: str | None = None
+        self._mic_check_sec = 5.0
+        self._reminder_check_sec = 3.0
         self._pending_antigravity_reports: collections.deque[AntigravityReportRequest] = collections.deque()
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -212,8 +241,16 @@ class JarvisOrchestrator:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("MCPClientPool initialization failed: %s", exc)
 
+        # Voice is optional: without a microphone or speech model, JARVIS still answers typed and Telegram requests
         if self._stt_override is None and self.enable_gpu_stt:
-            self.stt = await asyncio.to_thread(BilingualWhisperSTT, self.settings, local_files_only=True)
+            try:
+                self.stt = await asyncio.to_thread(BilingualWhisperSTT, self.settings, local_files_only=True)
+            except Exception as exc:  # noqa: BLE001
+                logger.error("Speech recognition failed to load; continuing without voice input: %s", exc)
+                self._voice_problem = (
+                    "Speech recognition couldn't load, so JARVIS can't hear you. Typing still works. "
+                    "Run scripts/doctor.py to see why."
+                )
 
         if self.router is None:
             self.router = HybridBrainRouter(
@@ -222,6 +259,7 @@ class JarvisOrchestrator:
                 safety_gate=self.safety_gate,
                 memory=self.memory,
                 fact_store=self.fact_store,
+                emit_session_updates=True,
             )
 
         if self.settings.telegram_enabled:
@@ -229,7 +267,15 @@ class JarvisOrchestrator:
                 self._telegram_ready = True
             else:
                 try:
-                    tg = TelegramBridge()
+                    tg = TelegramBridge(
+                        settings=self.settings,
+                        router=self.router,
+                        stt=self.stt,
+                        safety_gate=self.safety_gate,
+                        ws_broadcast_fn=self.emit_ws_event,
+                        state_machine=self.state_machine,
+                        turn_lock=self._turn_lock,
+                    )
                     await tg.start()
                     self.telegram_bridge = tg
                     self._telegram_ready = True
@@ -241,11 +287,24 @@ class JarvisOrchestrator:
         if self.enable_vram_monitor:
             self.vram_guard.start(self.emit_ws_event, interval_sec=3.0)
 
-        if self.enable_audio:
-            await self._start_audio_pipeline()
+        if self.enable_audio and self.stt is not None:
+            try:
+                await self._start_audio_pipeline()
+            except Exception as exc:  # noqa: BLE001
+                logger.error("Voice input could not start; continuing without it: %s", exc)
+                self._voice_problem = (
+                    "No microphone found. Plug one in and JARVIS will pick it up. Typing still works."
+                    if self.wake_engine is not None
+                    else "Wake word detection couldn't load, so JARVIS can't hear you. Typing still works."
+                )
+            self._spawn_task(self._watch_microphone())
 
         if self.settings.TTS_PRIMARY_PROVIDER == "kokoro" or self.settings.TTS_FALLBACK_PROVIDER == "kokoro":
             self._spawn_task(self._prewarm_kokoro())
+
+        if self._mcp_ready:
+            self._spawn_task(self._watch_reminders())
+            self._spawn_task(self._watch_web_monitors())
 
     async def _prewarm_kokoro(self) -> None:
         try:
@@ -265,6 +324,8 @@ class JarvisOrchestrator:
         """Gracefully stop background tasks, audio capture, VRAM guard, and bridges."""
         self.tts.cancel()
         self._stop_audio_worker.set()
+        for request_id in list(self.safety_gate.pending_confirmations):
+            self.safety_gate.resolve(request_id, False)  # a request still waiting would hold up the exit
         with contextlib.suppress(queue.Full):
             self._audio_queue.put_nowait(None)
 
@@ -302,6 +363,7 @@ class JarvisOrchestrator:
                 self.handle_utterance_ready,
                 self._loop,
                 wake_on_vad=True,
+                on_wake_timeout=self.handle_wake_timeout,
             )
 
         self._stop_audio_worker.clear()
@@ -345,7 +407,72 @@ class JarvisOrchestrator:
         """Emit an event through the state machine to all connected HUD subscribers."""
         await self.state_machine.emit_event(event_name, payload)
 
+    async def _set_voice_problem(self, problem: str | None) -> None:
+        """Tell the HUD when JARVIS stops or starts being able to hear."""
+        if problem == self._voice_problem:
+            return
+        self._voice_problem = problem
+        await self.emit_ws_event(
+            EventType.TOOL_STATUS.value,
+            {"tool": "microphone", "status": "UNAVAILABLE" if problem else "READY", "voice_problem": problem},
+        )
+
+    async def _watch_microphone(self) -> None:
+        """Notice an unplugged or missing microphone and pick it up again when it returns."""
+        delay = self._mic_check_sec
+        while True:
+            await asyncio.sleep(delay)
+            mic = self.mic_stream
+            if self._stop_audio_worker.is_set():
+                return
+            if mic is None:
+                continue
+            if getattr(mic, "is_healthy", True):
+                delay = self._mic_check_sec
+                await self._set_voice_problem(None)
+                continue
+            if self.state_machine.state == AssistantState.SPEAKING:
+                continue  # reopening the audio system would cut him off mid-sentence
+            if self._voice_problem is None:
+                if self.wake_engine is not None:
+                    self.wake_engine.cancel_utterance()
+                await self._set_voice_problem(
+                    "The microphone stopped working. JARVIS will reconnect as soon as it's back. Typing still works."
+                )
+            try:
+                recovered = await asyncio.to_thread(mic.recover_if_needed)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Microphone recovery error: %s", exc)
+                recovered = False
+            if recovered:
+                logger.info("Microphone is working again.")
+                delay = self._mic_check_sec
+                await self._set_voice_problem(None)
+            else:
+                delay = min(self._mic_check_sec * 6, delay * 1.5)
+
+    async def _end_stuck_listening(self, epoch: int) -> None:
+        """Leave LISTENING if no speech arrives, for example because the mic is muted or missing."""
+        started = time.monotonic()
+        longest = _LISTEN_PATIENCE_SEC + float(self.settings.MAX_UTTERANCE_SECONDS)
+        while True:
+            await asyncio.sleep(0.25)
+            if epoch != self._listen_epoch or self.state_machine.state != AssistantState.LISTENING:
+                return
+            elapsed = time.monotonic() - started
+            mic_live = self.mic_stream is not None and not self.mic_stream.muted
+            hearing = mic_live and bool(getattr(self.wake_engine, "is_hearing_speech", False))
+            if elapsed < _LISTEN_PATIENCE_SEC or (hearing and elapsed < longest) or self._turn_lock.locked():
+                continue
+            if self.wake_engine is not None:
+                self.wake_engine.cancel_utterance()
+            await self.state_machine.reset_to_idle("listen_timeout")
+            return
+
     async def _on_state_envelope(self, envelope: StateEventEnvelope) -> None:
+        if envelope.event == EventType.STATE_CHANGE and envelope.state == AssistantState.LISTENING:
+            self._listen_epoch += 1
+            self._spawn_task(self._end_stuck_listening(self._listen_epoch))
         raw_json = envelope.to_json()
         async with self._ws_lock:
             clients = list(self.ws_clients)
@@ -418,6 +545,22 @@ class JarvisOrchestrator:
         if not self.ws_clients:
             self._spawn_task(self._play_wake_chime())
 
+    async def handle_wake_timeout(self) -> None:
+        """Return from LISTENING -> IDLE when a manual/wake chime receives no follow-up speech."""
+        if self.state_machine.state == AssistantState.LISTENING and not self._turn_lock.locked():
+            await self.state_machine.reset_to_idle("wake_timeout")
+
+    async def _ensure_idle_on_turn_exit(self, my_gen: int) -> None:
+        """Guarantee no turn ever leaves the HUD stuck in THINKING/EXECUTING_TOOL."""
+        if (
+            my_gen == self._turn_generation
+            and self.state_machine.state in (
+                AssistantState.THINKING,
+                AssistantState.EXECUTING_TOOL,
+            )
+        ):
+            await self.state_machine.reset_to_idle("turn_cleanup")
+
     async def _play_wake_chime(self) -> None:
         try:
             chime = await asyncio.to_thread(self.tts.generate_chime_mp3, "wake")
@@ -458,12 +601,38 @@ class JarvisOrchestrator:
         overlap = sum(1 for tok in cand_tokens if tok in spoken_tokens) / len(cand_tokens)
         return overlap >= 0.65
 
+    def _continues_bare_wake(self, speech_started_at: float) -> bool:
+        """Return True for the question that follows a bare "Hey Jarvis" after a pause."""
+        return self._bare_wake_at > 0.0 and 0.0 <= speech_started_at - self._bare_wake_at <= _BARE_WAKE_WINDOW_SEC
+
+    async def _listen_for_command(self, wake_started_at: float) -> None:
+        """The user only said "Hey Jarvis": keep listening for what they want."""
+        # Set before anything awaits, because the question may already be waiting for this turn to end
+        self._bare_wake_at = wake_started_at
+        self._arm_followup_window()
+        if self.state_machine.state != AssistantState.LISTENING:
+            await self.state_machine.transition_to(AssistantState.LISTENING, {"wake_keyword": "jarvis"}, force=True)
+        if not self.ws_clients:
+            self._spawn_task(self._play_wake_chime())
+        # Skip this if the question has started or been recorded already, so none of it is thrown away
+        already_talking = self._utterances_in_flight > 1 or getattr(self.wake_engine, "is_capturing_utterance", False)
+        if self.wake_engine is not None and not already_talking:
+            self.wake_engine.trigger_manual_listen()
+
     async def handle_utterance_ready(self, pcm_int16: np.ndarray) -> None:
         """Transcribe completed speech utterance, support follow-up window & keyword barge-in, and speak reply."""
+        self._utterances_in_flight += 1
+        try:
+            await self._process_utterance(pcm_int16)
+        finally:
+            self._utterances_in_flight -= 1
+
+    async def _process_utterance(self, pcm_int16: np.ndarray) -> None:
         if self.stt is None:
             raise RuntimeError("BilingualWhisperSTT is not initialized.")
 
         explicit_wake = getattr(self.wake_engine, "last_utterance_had_explicit_wake", True)
+        trigger = getattr(self.wake_engine, "last_utterance_trigger", "manual" if explicit_wake else "vad")
         wake_started = float(getattr(self.wake_engine, "last_utterance_started_at", 0.0) or 0.0)
         if self.wake_engine is not None and hasattr(self.wake_engine, "last_utterance_started_at"):
             self.wake_engine.last_utterance_started_at = 0.0
@@ -490,17 +659,24 @@ class JarvisOrchestrator:
                 precomputed_stt = stt_check
                 candidate_text = (stt_check.get("text") or "").strip()
                 has_wake, _remainder = extract_command_after_wake(candidate_text)
-                if not has_wake:
+                if has_wake:
+                    logger.info(
+                        "Keyword barge-in detected ('Jarvis') during %s: %r",
+                        self.state_machine.state.value,
+                        candidate_text,
+                    )
+                    await self.interrupt_active_turn("keyword_barge_in")
+                elif not self._continues_bare_wake(speech_started_at):
                     logger.debug("Ignored non-Jarvis speech while busy: %r", candidate_text)
                     return
-                logger.info("Keyword barge-in detected ('Jarvis') during %s: %r", self.state_machine.state.value, candidate_text)
-                await self.interrupt_active_turn("keyword_barge_in")
+                # Otherwise "busy" was only us working out that the user had said "Hey Jarvis": this is the question
 
         my_gen = self._turn_generation
         async with self._turn_lock:
             if my_gen != self._turn_generation:
                 return
             self._active_turn_task = asyncio.current_task()
+            answered = False
             try:
                 if explicit_wake:
                     if self.state_machine.state == AssistantState.LISTENING:
@@ -509,6 +685,8 @@ class JarvisOrchestrator:
                         await self.state_machine.transition_to(
                             AssistantState.THINKING, {"source": "voice"}, force=True
                         )
+                elif self._is_followup_window_active(speech_started_at) and self.state_machine.state == AssistantState.IDLE:
+                    await self.state_machine.transition_to(AssistantState.THINKING, {"source": "voice_followup"})
 
                 if precomputed_stt is not None:
                     stt_meta = precomputed_stt
@@ -521,6 +699,11 @@ class JarvisOrchestrator:
                     return
 
                 user_text = (stt_meta.get("text") or "").strip()
+                # Too little of "Hey Jarvis" can be left to transcribe, but the wake word itself was heard
+                heard_only_name = is_bare_wake(user_text) if user_text else trigger == "wake_word"
+                if explicit_wake and heard_only_name:
+                    await self._listen_for_command(speech_started_at)
+                    return
                 if not user_text:
                     if self.state_machine.state != AssistantState.IDLE:
                         await self.state_machine.transition_to(
@@ -530,23 +713,13 @@ class JarvisOrchestrator:
 
                 if not explicit_wake:
                     has_wake, remainder = extract_command_after_wake(user_text)
-                    followup_active = self._is_followup_window_active(speech_started_at)
+                    followup_active = self._is_followup_window_active(speech_started_at) or self._continues_bare_wake(
+                        speech_started_at
+                    )
                     if has_wake:
                         logger.info("Keyword wake detected ('Jarvis'): %r", user_text)
-                        if not remainder:
-                            self._arm_followup_window()
-                            if self.state_machine.state == AssistantState.IDLE:
-                                await self.state_machine.transition_to(
-                                    AssistantState.LISTENING, {"wake_keyword": "jarvis"}
-                                )
-                            else:
-                                await self.state_machine.transition_to(
-                                    AssistantState.LISTENING, {"wake_keyword": "jarvis", "barge_in": True}, force=True
-                                )
-                            if not self.ws_clients:
-                                self._spawn_task(self._play_wake_chime())
-                            if self.wake_engine is not None:
-                                self.wake_engine.trigger_manual_listen()
+                        if heard_only_name:
+                            await self._listen_for_command(speech_started_at)
                             return
                         user_text = remainder
                         stt_meta = {**stt_meta, "text": user_text}
@@ -567,6 +740,7 @@ class JarvisOrchestrator:
                             AssistantState.THINKING, {"source": "voice"}, force=True
                         )
 
+                self._bare_wake_at = 0.0
                 await self.state_machine.emit_event(EventType.TRANSCRIPT_FINAL, stt_meta)
 
                 if self.router is None:
@@ -580,6 +754,7 @@ class JarvisOrchestrator:
                     telegram_notify_fn=self._notify_telegram_confirm,
                     progress_narrate_fn=self._narrate_progress,
                 )
+                answered = True
                 if my_gen != self._turn_generation:
                     return
                 await self._speak_response(turn_res["spoken_response"])
@@ -590,9 +765,12 @@ class JarvisOrchestrator:
                 logger.exception("Voice turn failed: %s", exc)
                 if my_gen == self._turn_generation:
                     await self.state_machine.reset_to_idle(f"voice_error: {exc}")
+                    if not answered:
+                        await self._speak_failure(exc)
             finally:
                 if self._active_turn_task is asyncio.current_task():
                     self._active_turn_task = None
+                await self._ensure_idle_on_turn_exit(my_gen)
 
     async def handle_user_text(self, text: str, *, source: str = "hud_text") -> dict[str, Any]:
         """Process a direct text prompt (from HUD or API) and speak/stream the response."""
@@ -608,6 +786,7 @@ class JarvisOrchestrator:
             if my_gen != self._turn_generation:
                 return {"spoken_response": "", "hud_canvas": {"mode": "NONE"}}
             self._active_turn_task = asyncio.current_task()
+            answered = False
             try:
                 if self.state_machine.state == AssistantState.SPEAKING:
                     self.tts.cancel()
@@ -628,6 +807,7 @@ class JarvisOrchestrator:
                 if self.router is None:
                     raise RuntimeError("HybridBrainRouter is not initialized.")
 
+                self._bare_wake_at = 0.0
                 turn_res = await self.router.process_turn(
                     clean,
                     stt_meta,
@@ -636,6 +816,7 @@ class JarvisOrchestrator:
                     telegram_notify_fn=self._notify_telegram_confirm,
                     progress_narrate_fn=self._narrate_progress,
                 )
+                answered = True
                 if my_gen != self._turn_generation:
                     return turn_res
                 await self._speak_response(turn_res["spoken_response"])
@@ -647,10 +828,21 @@ class JarvisOrchestrator:
                 logger.exception("Text turn failed: %s", exc)
                 if my_gen == self._turn_generation:
                     await self.state_machine.reset_to_idle(f"text_error: {exc}")
+                    if not answered:
+                        await self._speak_failure(exc)
                 raise
             finally:
                 if self._active_turn_task is asyncio.current_task():
                     self._active_turn_task = None
+                await self._ensure_idle_on_turn_exit(my_gen)
+
+    async def _speak_failure(self, exc: Exception) -> None:
+        """Say that a request failed, so someone who isn't looking at the HUD isn't left waiting."""
+        try:
+            await self._speak_response(explain_failure(exc))
+        except Exception as speech_exc:  # noqa: BLE001
+            logger.warning("Could not speak the failure message: %s", speech_exc)
+            await self.state_machine.reset_to_idle("failure_speech_error")
 
     async def _narrate_progress(self, cue_text: str) -> None:
         """Speak a brief, interruptible status update mid-turn for major workflows like Antigravity."""
@@ -739,7 +931,10 @@ class JarvisOrchestrator:
         action = str(msg.get("action") or msg.get("event") or "").upper()
         payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else msg
 
-        if action == "TRIGGER_LISTEN":
+        if action == "TRIGGER_LISTEN" and self._voice_problem is not None:
+            logger.info("Ignored a request to listen: %s", self._voice_problem)
+
+        elif action == "TRIGGER_LISTEN":
             if self.state_machine.state in (
                 AssistantState.SPEAKING,
                 AssistantState.THINKING,
@@ -778,6 +973,7 @@ class JarvisOrchestrator:
             new_muted = self.set_mic_muted(muted_val)
             if new_muted:
                 self._disarm_followup_window()
+                await self.handle_wake_timeout()
             await self.emit_ws_event("TOOL_STATUS", {"tool": "microphone", "muted": new_muted})
 
         elif action == "TTS_PLAYBACK_ENDED":
@@ -797,9 +993,10 @@ class JarvisOrchestrator:
         """Toggle or explicitly set microphone mute state."""
         if self.mic_stream is None:
             return False
-        if muted is None:
-            return self.mic_stream.toggle_mute()
-        return self.mic_stream.set_muted(bool(muted))
+        now_muted = self.mic_stream.toggle_mute() if muted is None else self.mic_stream.set_muted(bool(muted))
+        if now_muted and self.wake_engine is not None:
+            self.wake_engine.cancel_utterance()  # don't finish half a sentence after unmuting
+        return now_muted
 
     def _load_active_antigravity_session(self) -> dict[str, Any] | None:
         """Read the persisted temporary Antigravity session JSON if active."""
@@ -882,6 +1079,7 @@ class JarvisOrchestrator:
         self._spawn_task(self._speak_antigravity_summary(next_report))
 
     async def _speak_antigravity_summary(self, report: AntigravityReportRequest) -> None:
+        my_gen = self._turn_generation
         async with self._turn_lock:
             self._active_turn_task = asyncio.current_task()
             try:
@@ -900,6 +1098,112 @@ class JarvisOrchestrator:
             finally:
                 if self._active_turn_task is asyncio.current_task():
                     self._active_turn_task = None
+                await self._ensure_idle_on_turn_exit(my_gen)
+
+    async def _speak_text_aloud(self, text: str) -> None:
+        my_gen = self._turn_generation
+        async with self._turn_lock:
+            self._active_turn_task = asyncio.current_task()
+            try:
+                await self._speak_response(text)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed speaking alert text: %s", exc)
+                await self.state_machine.reset_to_idle("alert_speech_error")
+            finally:
+                if self._active_turn_task is asyncio.current_task():
+                    self._active_turn_task = None
+                await self._ensure_idle_on_turn_exit(my_gen)
+
+    async def _collect_due_reminders(self, reminders_file: Path) -> None:
+        """Show newly due reminders in the HUD and queue them to be spoken."""
+        items = json.loads(reminders_file.read_text(encoding="utf-8"))
+        if not isinstance(items, list):
+            return
+        now_ts = time.time()
+        due_messages: list[str] = []
+        changed = False
+        for item in items:
+            if not isinstance(item, dict) or item.get("triggered"):
+                continue
+            due_at = float(item.get("due_at") or 0.0)
+            msg = str(item.get("message") or "").strip()
+            if not msg or due_at <= 0 or now_ts < due_at:
+                continue
+            item["triggered"] = changed = True
+            reminder_key = f"{item.get('id')}|{due_at}|{msg}"
+            if reminder_key not in self._announced_reminders:
+                self._announced_reminders.add(reminder_key)
+                due_messages.append(msg)
+        for msg in due_messages:
+            self._due_reminders.append(msg)
+            await self.emit_ws_event(
+                EventType.TOOL_STATUS.value,
+                {"tool": "reminder", "status": "TRIGGERED", "message": msg},
+            )
+        if changed:
+            # Swap the file in one step so a reader never sees half of it
+            temp_file = reminders_file.with_suffix(".tmp")
+            temp_file.write_text(json.dumps(items, indent=2), encoding="utf-8")
+            os.replace(temp_file, reminders_file)
+
+    async def _watch_reminders(self) -> None:
+        """Poll backend/data/reminders.json and announce due reminders via HUD and TTS."""
+        reminders_file = REPO_ROOT / "backend" / "data" / "reminders.json"
+        while True:
+            await asyncio.sleep(self._reminder_check_sec)
+            try:
+                if reminders_file.is_file():
+                    await self._collect_due_reminders(reminders_file)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Reminder watcher warning: %s", exc)
+            # Anything that came due while he was busy waits here until he's free
+            if self._due_reminders and self.state_machine.state == AssistantState.IDLE and not self._turn_lock.locked():
+                messages = [msg.rstrip(" .") for msg in self._due_reminders]
+                self._due_reminders.clear()
+                self._spawn_task(self._speak_text_aloud(f"Sir, a reminder: {'. Also, '.join(messages)}."))
+
+    async def _watch_web_monitors(self) -> None:
+        """Periodically check monitored websites & competitors for updates."""
+        from backend.brain.research_engine import WebMonitorStore
+
+        while True:
+            try:
+                await asyncio.sleep(60.0)
+                store = WebMonitorStore()
+                try:
+                    results = await store.check_due_monitors()
+                finally:
+                    store.close()
+                for item in results:
+                    if isinstance(item, dict) and item.get("changed"):
+                        await self.emit_ws_event(
+                            EventType.TOOL_STATUS.value,
+                            {
+                                "tool": "web_monitor",
+                                "status": "CHANGED",
+                                "name": item.get("name"),
+                                "url": item.get("url"),
+                                "diff_summary": item.get("diff_summary"),
+                            },
+                        )
+                        if (
+                            self.telegram_bridge is not None
+                            and getattr(self.telegram_bridge, "_app", None) is not None
+                            and self.settings.TELEGRAM_ALLOWED_CHAT_ID
+                        ):
+                            with contextlib.suppress(Exception):
+                                await self.telegram_bridge._app.bot.send_message(
+                                    chat_id=self.settings.TELEGRAM_ALLOWED_CHAT_ID,
+                                    text=f"Monitor Alert ({item.get('name')}):\n{item.get('diff_summary')}\n{item.get('url')}",
+                                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Web monitor watcher warning: %s", exc)
 
 
 def create_app(orchestrator: JarvisOrchestrator | None = None) -> FastAPI:
@@ -919,6 +1223,37 @@ def create_app(orchestrator: JarvisOrchestrator | None = None) -> FastAPI:
         version="1.0.0",
         lifespan=lifespan,
     )
+    fastapi_app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://localhost:3001",
+            "tauri://localhost",
+        ],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    # A hostile site can point its own domain at 127.0.0.1 to look local, so check the name it used too.
+    host = orch.settings.JARVIS_HOST
+    if host not in ("0.0.0.0", "::"):
+        fastapi_app.add_middleware(
+            TrustedHostMiddleware,
+            allowed_hosts=["127.0.0.1", "localhost", "testserver", host],
+        )
+
+    @fastapi_app.middleware("http")
+    async def block_other_websites(request: Request, call_next: Any) -> Any:
+        """Stop websites open in the user's browser from operating JARVIS (native clients send no Origin)."""
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            origin = request.headers.get("origin")
+            cross_site = request.headers.get("sec-fetch-site", "").lower() == "cross-site"
+            if not _is_allowed_ws_origin(origin) or (origin is None and cross_site):
+                logger.warning("Blocked %s %s from website %s", request.method, request.url.path, origin)
+                return JSONResponse({"detail": "This website isn't allowed to control JARVIS."}, status_code=403)
+        return await call_next(request)
+
     fastapi_app.state.orchestrator = orch
 
     @fastapi_app.get("/health")
@@ -939,7 +1274,9 @@ def create_app(orchestrator: JarvisOrchestrator | None = None) -> FastAPI:
             "ws_clients": len(orch.ws_clients),
             "mcp_ready": orch._mcp_ready,
             "telegram_ready": orch._telegram_ready,
+            "voice_problem": orch._voice_problem,
             "vram": orch.vram_guard.get_vram_status_mb(),
+            "model_status": getattr(orch.router, "last_model_status", None) if orch.router is not None else None,
             "persistent_facts_count": orch.fact_store.fact_count(),
             "config": orch.settings.safe_summary(),
         }
@@ -957,6 +1294,211 @@ def create_app(orchestrator: JarvisOrchestrator | None = None) -> FastAPI:
     @fastapi_app.post("/api/antigravity/session")
     async def api_antigravity_session(session: AntigravitySessionUpdateRequest) -> dict[str, Any]:
         return await orch.handle_antigravity_session_update(session)
+
+    @fastapi_app.get("/api/memory")
+    async def api_get_memory(project: str | None = None) -> dict[str, Any]:
+        return {
+            "facts": orch.fact_store.get_all_facts(project=project),
+            "projects": orch.fact_store.get_projects(),
+            "today_summary": orch.fact_store.get_daily_summary(),
+            "daily_summaries": orch.fact_store.list_daily_summaries(limit=7),
+            "total_turns": orch.fact_store.total_turns_count(),
+        }
+
+    @fastapi_app.post("/api/memory/facts")
+    async def api_upsert_fact(body: dict[str, Any]) -> dict[str, Any]:
+        ok = orch.fact_store.upsert_fact(
+            key=str(body.get("key") or ""),
+            value=str(body.get("value") or ""),
+            category=str(body.get("category") or "general"),
+            project=str(body.get("project") or "global"),
+            compute_embedding=True,
+        )
+        return {"status": "ok" if ok else "error"}
+
+    @fastapi_app.delete("/api/memory/facts/{fact_key}")
+    async def api_delete_fact(fact_key: str) -> dict[str, Any]:
+        deleted = orch.fact_store.delete_fact(fact_key)
+        return {"status": "ok" if deleted else "not_found", "deleted": deleted}
+
+    @fastapi_app.get("/api/memory/search")
+    async def api_search_memory(q: str = "", project: str | None = None) -> dict[str, Any]:
+        return orch.fact_store.semantic_search(q, project=project, include_conversations=True, limit=10)
+
+    @fastapi_app.post("/api/memory/daily-summary")
+    async def api_daily_summary(body: dict[str, Any] | None = None) -> dict[str, Any]:
+        date_str = str((body or {}).get("date") or "").strip() or None
+        return orch.fact_store.generate_daily_summary(date_str=date_str, force_refresh=True)
+
+    @fastapi_app.get("/api/memory/history")
+    async def api_memory_history(limit: int = 30) -> dict[str, Any]:
+        return {"turns": orch.fact_store.get_recent_turns(limit=max(1, min(100, limit)))}
+
+    @fastapi_app.get("/api/agents")
+    async def api_agents_overview() -> dict[str, Any]:
+        from backend.brain.agents import AgentOrchestratorStore
+        from backend.brain.research_engine import WebMonitorStore
+
+        ag_store = AgentOrchestratorStore()
+        mon_store = WebMonitorStore()
+        try:
+            return {
+                "agents": [
+                    {"name": a["name"], "role": a["role"], "builtin": a["builtin"], "tools": a["tools"]}
+                    for a in ag_store.list_agents()
+                ],
+                "tasks": ag_store.list_tasks(limit=25),
+                "messages": ag_store.list_messages(limit=30),
+                "monitors": mon_store.list_monitors(),
+                "monitor_events": mon_store.recent_events(15),
+            }
+        finally:
+            ag_store.close()
+            mon_store.close()
+
+    @fastapi_app.post("/api/agents/custom")
+    async def api_create_custom_agent(body: dict[str, Any]) -> dict[str, Any]:
+        from backend.brain.agents import AgentOrchestratorStore
+
+        ag_store = AgentOrchestratorStore()
+        try:
+            return ag_store.create_custom_agent(
+                name=str(body.get("name") or ""),
+                role=str(body.get("role") or ""),
+                system_prompt=str(body.get("system_prompt") or ""),
+                allowed_tools=body.get("allowed_tools") if isinstance(body.get("allowed_tools"), list) else None,
+            )
+        finally:
+            ag_store.close()
+
+    @fastapi_app.post("/api/agents/monitors/check")
+    async def api_check_monitors_now() -> dict[str, Any]:
+        from backend.brain.research_engine import WebMonitorStore
+
+        mon_store = WebMonitorStore()
+        try:
+            monitors = mon_store.list_monitors()
+            results = [await mon_store.check_monitor(m["id"]) for m in monitors]
+            return {"checked": len(results), "results": results}
+        finally:
+            mon_store.close()
+
+    @fastapi_app.get("/api/files")
+    async def api_files_browse(path: str = "") -> dict[str, Any]:
+        roots = [
+            str(Path(r).expanduser().resolve())
+            for r in orch.settings.ALLOWLISTED_FOLDERS
+            if Path(r).expanduser().is_dir()
+        ]
+        target = Path(path.strip()).expanduser().resolve() if path.strip() else (Path(roots[0]) if roots else REPO_ROOT)
+        if not orch.safety_gate.is_within_allowlisted_folder(target) or not target.is_dir():
+            target = Path(roots[0]) if roots else REPO_ROOT
+        entries = []
+        for item in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))[:120]:
+            if item.name.startswith(".") or item.name in ("node_modules", "__pycache__", ".venv"):
+                continue
+            try:
+                sz = item.stat().st_size if item.is_file() else 0
+            except OSError:
+                sz = 0
+            entries.append({"name": item.name, "path": str(item), "is_dir": item.is_dir(), "size_bytes": sz})
+        return {"roots": roots, "current_path": str(target), "entries": entries}
+
+    @fastapi_app.get("/api/files/preview")
+    async def api_files_preview(path: str) -> dict[str, Any]:
+        from backend.brain.knowledge_base import extract_document_data
+
+        target = Path(path.strip()).expanduser().resolve()
+        if not orch.safety_gate.is_within_allowlisted_folder(target) or not target.is_file():
+            return {"status": "ERROR", "error": "File is outside allowlisted folders or missing."}
+        data = extract_document_data(target)
+        return {
+            "status": data.get("status"),
+            "name": target.name,
+            "preview": str(data.get("text") or "")[:6000],
+            "error": data.get("error"),
+        }
+
+    @fastapi_app.get("/api/reminders")
+    async def api_reminders_list() -> dict[str, Any]:
+        reminders_file = REPO_ROOT / "backend" / "data" / "reminders.json"
+        items: list[dict[str, Any]] = []
+        if reminders_file.is_file():
+            with contextlib.suppress(Exception):
+                raw = json.loads(reminders_file.read_text(encoding="utf-8"))
+                if isinstance(raw, list):
+                    items = [r for r in raw if isinstance(r, dict)]
+        pending = [r for r in items if not r.get("triggered")]
+        return {"pending_count": len(pending), "pending": pending[:10]}
+
+    def _query_autostart_enabled() -> bool:
+        if os.name != "nt":
+            return False
+        script = REPO_ROOT / "scripts" / "register_autostart.ps1"
+        if not script.is_file():
+            return False
+        try:
+            proc = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(script),
+                    "-Status",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return "ENABLED" in (proc.stdout or "").upper()
+        except Exception:  # noqa: BLE001
+            return False
+
+    @fastapi_app.get("/api/autostart")
+    async def api_autostart_status() -> dict[str, Any]:
+        enabled = await asyncio.to_thread(_query_autostart_enabled)
+        return {"enabled": enabled, "task_name": "JarvisPersonalAssistant"}
+
+    @fastapi_app.post("/api/autostart/toggle")
+    async def api_autostart_toggle(body: dict[str, Any] | None = None) -> dict[str, Any]:
+        if os.name != "nt":
+            return {"status": "ERROR", "enabled": False, "error": "Windows autostart is only supported on Windows."}
+        script = REPO_ROOT / "scripts" / "register_autostart.ps1"
+        if not script.is_file():
+            return {"status": "ERROR", "enabled": False, "error": f"Missing {script}"}
+        current = await asyncio.to_thread(_query_autostart_enabled)
+        desired = bool(body["enabled"]) if isinstance(body, dict) and "enabled" in body else (not current)
+        args = [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(script),
+        ]
+        if not desired:
+            args.append("-Unregister")
+        proc = await asyncio.to_thread(
+            subprocess.run,
+            args,
+            capture_output=True,
+            text=True,
+            timeout=12,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        enabled_now = await asyncio.to_thread(_query_autostart_enabled)
+        return {
+            "status": "ok" if proc.returncode == 0 else "error",
+            "enabled": enabled_now,
+            "message": (proc.stdout or proc.stderr or "").strip(),
+        }
 
     @fastapi_app.websocket("/ws/hud")
     async def ws_hud(websocket: WebSocket) -> None:
@@ -976,6 +1518,14 @@ def create_app(orchestrator: JarvisOrchestrator | None = None) -> FastAPI:
                 payload={"connected": True},
             )
             await websocket.send_text(initial.to_json())
+
+            if orch.router is not None and getattr(orch.router, "last_model_status", None):
+                model_env = StateEventEnvelope(
+                    event=EventType.MODEL_STATUS,
+                    state=orch.state_machine.state,
+                    payload=orch.router.last_model_status,
+                )
+                await websocket.send_text(model_env.to_json())
 
             active_session = orch._load_active_antigravity_session()
             if active_session is not None:

@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { AudioAnalyzerController } from "./useAudioAnalyzer";
+import { JARVIS_HTTP_URL, JARVIS_WS_URL } from "@/lib/backend";
 
 export type AssistantState =
   | "IDLE"
@@ -107,8 +108,66 @@ export interface AntigravitySessionPayload {
   tasks: AntigravityTaskItem[];
 }
 
-const DEFAULT_WS_URL =
-  process.env.NEXT_PUBLIC_JARVIS_WS_URL || "ws://127.0.0.1:8765/ws/hud";
+export interface SessionStepItem {
+  id: string;
+  index: number;
+  title: string;
+  detail: string;
+  status: "pending" | "active" | "completed" | "warning" | "error";
+  model?: string;
+  tool?: string | null;
+  timestamp: number;
+}
+
+export interface LiveSessionPayload {
+  session_id: string;
+  app_target: string;
+  prompt: string;
+  workspace?: string | null;
+  backend_used: string;
+  model_used: string;
+  status: "RUNNING" | "AWAITING_CONFIRMATION" | "WAITING_FOR_ANTIGRAVITY" | "COMPLETED" | "ERROR" | "CANCELLED";
+  started_at: number;
+  what_happened: string;
+  what_is_next: string;
+  steps: SessionStepItem[];
+  changed_files?: string[];
+  result_url?: string | null;
+  output_preview?: string | null;
+  show_popup?: boolean;
+}
+
+export interface ModelStatusPayload {
+  primary_backend: string;
+  primary_model: string;
+  active_backend: string;
+  active_model: string;
+  is_fallback: boolean;
+  fallback_reason?: string | null;
+  latency_ms?: number | null;
+  updated_at?: number;
+}
+
+const CANNOT_HEAR_TITLE = "JARVIS can't hear you";
+
+export interface HudNotice {
+  id: number;
+  kind: "reminder" | "monitor" | "error" | "info";
+  title: string;
+  body?: string;
+}
+
+/** Turn the backend's internal failure reason into something a person can act on. */
+function describeTurnFailure(reason: string): string {
+  const detail = reason.replace(/^(voice|text)_error:\s*/, "").trim();
+  if (/All cloud LLM backends failed/i.test(detail)) {
+    return "None of the AI models answered. Check your internet connection and API limits, then try again.";
+  }
+  if (/API_KEY/.test(detail)) {
+    return "No AI model is set up. Add a Groq or OpenRouter key to the .env file.";
+  }
+  return detail.slice(0, 220) || "Try again, or check the backend window for details.";
+}
 
 /**
  * WebSocket client connecting to ws://127.0.0.1:8765/ws/hud, parsing all 11 event envelopes,
@@ -123,20 +182,46 @@ export function useJarvisSocket(audioAnalyzer?: AudioAnalyzerController) {
   const [state, setState] = useState<AssistantState>("IDLE");
   const [connected, setConnected] = useState(false);
   const [muted, setMuted] = useState(false);
+  const mutedRef = useRef(false);
+  mutedRef.current = muted;
+  /** Why JARVIS can't hear, in words for the user. Empty when voice input works. */
+  const [voiceProblem, setVoiceProblem] = useState("");
+  const voiceProblemRef = useRef("");
+  voiceProblemRef.current = voiceProblem;
   const [userTranscript, setUserTranscript] = useState("");
   const [assistantText, setAssistantText] = useState("");
   const [wordBoundaries, setWordBoundaries] = useState<WordBoundaryItem[]>([]);
   const [visualCanvas, setVisualCanvas] = useState<VisualCanvasPayload>({ mode: "NONE" });
-  const [canvasOpen, setCanvasOpen] = useState(false);
+  const [canvasRevision, setCanvasRevision] = useState(0);
   const [pendingConfirmation, setPendingConfirmation] = useState<ConfirmationPrompt | null>(null);
   const [toolStatus, setToolStatus] = useState<ToolStatusPayload | null>(null);
   const [systemMetrics, setSystemMetrics] = useState<SystemMetricsPayload | null>(null);
   const [antigravityReport, setAntigravityReport] = useState<AntigravityReportPayload | null>(null);
   const [antigravitySession, setAntigravitySession] = useState<AntigravitySessionPayload | null>(null);
+  const [liveSession, setLiveSession] = useState<LiveSessionPayload | null>(null);
+  const [notices, setNotices] = useState<HudNotice[]>([]);
+  const noticeIdRef = useRef<number>(0);
+  const [modelStatus, setModelStatus] = useState<ModelStatusPayload | null>(null);
   const [followupTimeoutSec, setFollowupTimeoutSec] = useState<number>(0);
   const [followupRemainingSec, setFollowupRemainingSec] = useState<number>(0);
   const followupDeadlineRef = useRef<number>(0);
   const prevIsPlayingRef = useRef<boolean>(false);
+
+  const addNotice = useCallback((kind: HudNotice["kind"], title: string, body?: string) => {
+    noticeIdRef.current += 1;
+    const notice: HudNotice = { id: noticeIdRef.current, kind, title, body };
+    // Keep one copy of a repeated message, newest last, and never more than three on screen.
+    setNotices((prev) => [...prev.filter((n) => n.title !== title || n.body !== body), notice].slice(-3));
+  }, []);
+
+  const dismissNotice = useCallback((id: number) => {
+    setNotices((prev) => prev.filter((n) => n.id !== id));
+  }, []);
+
+  // Once he can hear again, the notice saying he can't is out of date
+  useEffect(() => {
+    if (!voiceProblem) setNotices((prev) => prev.filter((n) => n.title !== CANNOT_HEAR_TITLE));
+  }, [voiceProblem]);
 
   const sendAction = useCallback((action: string, payload: Record<string, unknown> = {}) => {
     const ws = wsRef.current;
@@ -146,21 +231,31 @@ export function useJarvisSocket(audioAnalyzer?: AudioAnalyzerController) {
   }, []);
 
   const triggerListen = useCallback(() => {
+    if (voiceProblemRef.current) {
+      addNotice("error", CANNOT_HEAR_TITLE, voiceProblemRef.current);
+      return;
+    }
     audioRef.current?.stopAudio();
+    // Talking to a muted mic would leave JARVIS listening forever, so turn it on first
+    if (mutedRef.current) sendAction("TOGGLE_MUTE", { muted: false });
     sendAction("TRIGGER_LISTEN");
-  }, [sendAction]);
+  }, [sendAction, addNotice]);
 
   const sendTextPrompt = useCallback(
-    (text: string) => {
+    (text: string): boolean => {
       const clean = text.trim();
-      if (!clean) return;
+      if (!clean) return false;
+      if (!sendAction("TEXT_PROMPT", { text: clean })) {
+        addNotice("error", "Not sent", "JARVIS is offline. Your message is still in the box, so you can send it once he's back.");
+        return false;
+      }
       audioRef.current?.stopAudio();
       setUserTranscript(clean);
       setWordBoundaries([]);
       setAssistantText("");
-      sendAction("TEXT_PROMPT", { text: clean });
+      return true;
     },
-    [sendAction]
+    [sendAction, addNotice]
   );
 
   const sendConfirmation = useCallback(
@@ -185,10 +280,11 @@ export function useJarvisSocket(audioAnalyzer?: AudioAnalyzerController) {
   );
 
   const resetMemory = useCallback(() => {
-    sendAction("RESET_MEMORY");
+    if (!sendAction("RESET_MEMORY")) return false;
     setUserTranscript("");
     setAssistantText("Conversation memory cleared, Sir.");
     setWordBoundaries([]);
+    return true;
   }, [sendAction]);
 
   const closeAntigravitySession = useCallback(() => {
@@ -204,13 +300,24 @@ export function useJarvisSocket(audioAnalyzer?: AudioAnalyzerController) {
     const connect = () => {
       if (unmounted) return;
       try {
-        const ws = new WebSocket(DEFAULT_WS_URL);
+        const ws = new WebSocket(JARVIS_WS_URL);
         wsRef.current = ws;
 
         ws.onopen = () => {
           if (unmounted) return;
           setConnected(true);
+          setPendingConfirmation(null);
           retryDelayMs = 1500;
+          // The connect event doesn't say whether the mic is muted, so ask. The mic icon must never be wrong.
+          fetch(`${JARVIS_HTTP_URL}/api/status`)
+            .then((res) => (res.ok ? res.json() : null))
+            .then((status) => {
+              if (unmounted || !status) return;
+              if (typeof status.muted === "boolean") setMuted(status.muted);
+              setVoiceProblem(typeof status.voice_problem === "string" ? status.voice_problem : "");
+              if (status.vram) setSystemMetrics(status.vram as SystemMetricsPayload);
+            })
+            .catch(() => {});
         };
 
         ws.onmessage = (ev) => {
@@ -223,18 +330,41 @@ export function useJarvisSocket(audioAnalyzer?: AudioAnalyzerController) {
 
             if (envState) {
               setState(envState);
-              if (envState !== "PRE_EXECUTION_CONFIRM") {
-                setPendingConfirmation(null);
-              }
             }
 
             switch (eventType) {
               case "STATE_CHANGE": {
+                if (payload.previous_state === "PRE_EXECUTION_CONFIRM" && envState !== "PRE_EXECUTION_CONFIRM") {
+                  setPendingConfirmation(null);
+                }
+                const reason = typeof payload.reason === "string" ? payload.reason : "";
+                if (envState === "IDLE" && /^(voice|text)_error/.test(reason)) {
+                  addNotice("error", "JARVIS couldn't finish that", describeTurnFailure(reason));
+                  // The backend never closes the step list of a failed turn, so close it here.
+                  setLiveSession((prev) =>
+                    prev && prev.status === "RUNNING"
+                      ? {
+                          ...prev,
+                          status: "ERROR",
+                          what_happened: describeTurnFailure(reason),
+                          what_is_next: "",
+                          steps: prev.steps.map((s) => (s.status === "active" ? { ...s, status: "error" } : s)),
+                        }
+                      : prev
+                  );
+                }
                 if (typeof payload.muted === "boolean") {
                   setMuted(payload.muted);
                 }
                 if (payload.vram && typeof payload.vram === "object") {
                   setSystemMetrics(payload.vram as SystemMetricsPayload);
+                }
+                if (envState === "IDLE") {
+                  setToolStatus((prev) =>
+                    prev && prev.status && prev.status !== "RUNNING" && prev.status !== "AWAITING_CONFIRMATION"
+                      ? null
+                      : prev
+                  );
                 }
                 if (envState === "LISTENING" || envState === "THINKING" || envState === "SPEAKING") {
                   followupDeadlineRef.current = 0;
@@ -300,7 +430,7 @@ export function useJarvisSocket(audioAnalyzer?: AudioAnalyzerController) {
                 const canvasPayload = payload as unknown as VisualCanvasPayload;
                 setVisualCanvas(canvasPayload);
                 if (canvasPayload.mode && canvasPayload.mode !== "NONE") {
-                  setCanvasOpen(true);
+                  setCanvasRevision((n) => n + 1);
                 }
                 break;
               }
@@ -315,6 +445,21 @@ export function useJarvisSocket(audioAnalyzer?: AudioAnalyzerController) {
               }
               case "TOOL_STATUS": {
                 const statusObj = payload as unknown as ToolStatusPayload;
+                if (statusObj.tool === "reminder") {
+                  addNotice("reminder", "Reminder", String(payload.message || ""));
+                  break;
+                }
+                if (statusObj.tool === "web_monitor") {
+                  addNotice("monitor", `${String(payload.name || "A website")} changed`, String(payload.diff_summary || payload.url || ""));
+                  break;
+                }
+                if (statusObj.tool === "memory") break;
+                if (statusObj.tool === "microphone" && "voice_problem" in payload) {
+                  setVoiceProblem(typeof payload.voice_problem === "string" ? payload.voice_problem : "");
+                }
+                if (statusObj.status === "RUNNING" || statusObj.status === "DENIED") {
+                  setPendingConfirmation((prev) => (prev && prev.tool_name === statusObj.tool ? null : prev));
+                }
                 if (typeof statusObj.muted === "boolean") {
                   setMuted(statusObj.muted);
                 }
@@ -341,6 +486,23 @@ export function useJarvisSocket(audioAnalyzer?: AudioAnalyzerController) {
                 } else {
                   setAntigravitySession(null);
                   setAntigravityReport(null);
+                }
+                break;
+              }
+              case "SESSION_UPDATE": {
+                const sess = payload as unknown as LiveSessionPayload;
+                if (sess && sess.session_id) {
+                  setLiveSession({
+                    ...sess,
+                    steps: Array.isArray(sess.steps) ? sess.steps : [],
+                  });
+                }
+                break;
+              }
+              case "MODEL_STATUS": {
+                const ms = payload as unknown as ModelStatusPayload;
+                if (ms && ms.active_model) {
+                  setModelStatus(ms);
                 }
                 break;
               }
@@ -377,7 +539,7 @@ export function useJarvisSocket(audioAnalyzer?: AudioAnalyzerController) {
       }
       wsRef.current?.close();
     };
-  }, []);
+  }, [addNotice]);
 
   // Notify backend & start exact follow-up silence countdown right when browser TTS audio ends
   const isAudioPlaying = Boolean(audioAnalyzer?.isPlaying);
@@ -410,6 +572,13 @@ export function useJarvisSocket(audioAnalyzer?: AudioAnalyzerController) {
     return () => window.clearInterval(timer);
   }, [followupRemainingSec, state]);
 
+  /** Fraction (1 to 0) of the follow-up window left, read every frame by the core ring. */
+  const getFollowupFraction = useCallback((): number => {
+    if (followupDeadlineRef.current <= 0 || followupTimeoutSec <= 0) return 0;
+    const left = (followupDeadlineRef.current - Date.now()) / (followupTimeoutSec * 1000);
+    return Math.max(0, Math.min(1, left));
+  }, [followupTimeoutSec]);
+
   // Listen for Tauri global shortcut custom window events when hosted inside Tauri v2
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -427,18 +596,23 @@ export function useJarvisSocket(audioAnalyzer?: AudioAnalyzerController) {
     state,
     connected,
     muted,
+    voiceProblem,
     userTranscript,
     assistantText,
     wordBoundaries,
     visualCanvas,
-    canvasOpen,
-    setCanvasOpen,
+    canvasRevision,
     pendingConfirmation,
     toolStatus,
     systemMetrics,
     antigravityReport,
     antigravitySession,
+    liveSession,
+    notices,
+    dismissNotice,
+    modelStatus,
     followupRemainingSec,
+    getFollowupFraction,
     dismissAntigravityReport: () => setAntigravityReport(null),
     closeAntigravitySession,
     triggerListen,
