@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import difflib
 import hashlib
 import html
 import json
@@ -581,6 +582,66 @@ def save_finding_to_knowledge(
     }
 
 
+_RELOAD_DELAY_SEC = 3.0
+_COUNTED_THINGS = (
+    r"(?:page ?)?views?|visits?|visitors?|hits|users?(?: online)?|online|people|watching|viewers?|likes?|followers?|"
+    r"subscribers?|comments?|replies|shares?|downloads?|reads?|votes?|points"
+)
+_CHANGING_BITS_RE = re.compile(
+    rf"""
+    \b\d{{1,2}}:\d{{2}}(?::\d{{2}})?(?:\s?[ap]\.?m\b\.?)?                                     # 14:05:09, 2:05 pm
+    | \b(?:\d+|an?|one|a\ few)\s(?:sec(?:ond)?|min(?:ute)?|hour|hr|day|week|month)s?\sago\b   # 5 minutes ago
+    | \bjust\snow\b
+    | \b\d[\d,.]*\s?[km]?\+?\s(?:{_COUNTED_THINGS})\b                                        # 1,204 views
+    | \b(?:{_COUNTED_THINGS})\s?:\s?\d[\d,.]*[km]?                                           # Visitors: 1,204
+    """,
+    flags=re.IGNORECASE | re.VERBOSE,
+)
+
+
+def _hide_changing_bits(text: str, today: dt.date | None = None) -> str:
+    """Blank out clocks, counters and the current date, which change without the page having any news."""
+    out = _CHANGING_BITS_RE.sub("…", text)
+    if today is not None:
+        for day in (today, today - dt.timedelta(days=1)):
+            d, month, year = day.day, day.strftime("%B"), day.year
+            short = day.strftime("%b")
+            forms = [
+                day.isoformat(), f"{d:02}/{day.month:02}/{year}", f"{day.month:02}/{d:02}/{year}",
+                *(f"{d} {m} {year}" for m in (month, short)), *(f"{m} {d}, {year}" for m in (month, short)),
+                *(f"{d:02} {m} {year}" for m in (month, short)), *(f"{m} {d:02}, {year}" for m in (month, short)),
+            ]  # fmt: skip
+            weekday = rf"(?:(?:{day.strftime('%A')}|{day.strftime('%a')}),?\s)?"
+            out = re.sub(rf"\b{weekday}(?:{'|'.join(map(re.escape, forms))})\b", "…", out, flags=re.IGNORECASE)
+    return out
+
+
+def _real_changes(old: str, new: str, reloaded: str | None = None) -> list[tuple[str, str]]:
+    """List (before, after) for each changed passage, skipping what differs between two loads of the same page."""
+    a, b = old.split(), new.split()
+    unstable: set[int] = set()
+    vanishing: set[int] = set()
+    if reloaded is not None:
+        again = reloaded.split()
+        for tag, b1, b2, _c1, _c2 in difflib.SequenceMatcher(None, b, again, autojunk=False).get_opcodes():
+            if tag == "insert":
+                vanishing.add(b1)
+            elif tag != "equal":
+                unstable.update(range(b1, b2))
+                vanishing.update((b1, b2))
+    changes: list[tuple[str, str]] = []
+    for tag, a1, a2, b1, b2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        if b1 == b2 and b1 in vanishing:
+            continue
+        if b1 < b2 and all(i in unstable for i in range(b1, b2)):
+            continue
+        lead = " ".join(b[max(0, b1 - 8) : b1])
+        changes.append((f"{lead} {' '.join(a[a1:a2])}".strip(), f"{lead} {' '.join(b[b1:b2])}".strip()))
+    return changes
+
+
 class WebMonitorStore:
     """SQLite-backed watcher for monitoring specific websites and competitor pages for changes."""
 
@@ -708,10 +769,11 @@ class WebMonitorStore:
                 self._conn.execute("UPDATE monitors SET last_checked = ? WHERE id = ?;", (now, row["id"]))
             return {"status": "ERROR", "monitor_id": row["id"], "error": page.get("error", "Fetch failed")}
 
+        today = dt.date.today()
         new_hash = str(page["text_hash"])
-        new_text = str(page["text"])
+        new_text = _hide_changing_bits(str(page["text"]), today)
         old_hash = str(row["last_hash"] or "")
-        old_text = str(row["last_snapshot"] or "")
+        old_text = _hide_changing_bits(str(row["last_snapshot"] or ""))
 
         if not old_hash:
             with self._lock, self._conn:
@@ -727,18 +789,26 @@ class WebMonitorStore:
                 "baseline_captured": True,
             }
 
-        if new_hash == old_hash:
+        changes = [] if new_hash == old_hash else _real_changes(old_text, new_text)
+        if changes:
+            # Rotating quotes, ads and unusual counters differ on every load, so load it once more to spot them
+            await asyncio.sleep(_RELOAD_DELAY_SEC)
+            second = await fetch_webpage_clean(row["url"], max_chars=12000)
+            if second.get("status") == "SUCCESS":
+                changes = _real_changes(old_text, new_text, _hide_changing_bits(str(second["text"]), today))
+        if not changes:
             with self._lock, self._conn:
                 self._conn.execute("UPDATE monitors SET last_checked = ? WHERE id = ?;", (now, row["id"]))
             return {"status": "SUCCESS", "monitor_id": row["id"], "name": row["name"], "changed": False}
 
         focus_hint = f"Focus on: {row['focus']}." if row["focus"] else ""
+        listed = "\n".join(f"- BEFORE: {before[:400] or '(nothing)'}\n  AFTER: {after[:400]}" for before, after in changes[:15])
         diff_summary, _ = await llm_generate_with_fallback(
-            f"Compare OLD vs NEW content from monitored {row['category']} '{row['name']}' ({row['url']}). "
+            f"These passages changed on monitored {row['category']} '{row['name']}' ({row['url']}). "
             f"Summarize concrete changes (pricing, new announcements, features, dates) in 2-4 bullet points. {focus_hint}\n\n"
-            f"OLD:\n{old_text[:4000]}\n\nNEW:\n{new_text[:4000]}"
+            f"{listed}"
         )
-        summary = diff_summary or f"Content changed on {row['name']} ({row['url']})."
+        summary = diff_summary or f"Changed on {row['name']}: {changes[0][1][:300]}"
         with self._lock, self._conn:
             self._conn.execute(
                 "UPDATE monitors SET last_hash = ?, last_snapshot = ?, last_checked = ?, last_changed = ?, last_diff_summary = ? WHERE id = ?;",

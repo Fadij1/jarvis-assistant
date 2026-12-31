@@ -21,7 +21,7 @@ def explain_failure(exc: BaseException) -> str:
             "or API limits, then ask me again."
         )
     if "API_KEY" in detail:
-        return "I have no AI model set up yet, Sir. Please add a Groq or OpenRouter key to the settings file."
+        return "I have no AI model set up yet, Sir. Please add a Groq, OpenRouter or Gemini key to the settings file."
     return "Something went wrong while I was working on that, Sir. The details are in the backend window."
 
 

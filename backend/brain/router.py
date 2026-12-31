@@ -87,6 +87,13 @@ _LIVE_SCREEN_KEYWORDS = (
 
 # A screenshot leaves the laptop only when the user plainly asks for that.
 _SEND_REQUEST_RE = re.compile(r"\b(?:send|telegram|share|forward)\b")
+# Checked against lower-case words without punctuation, because speech arrives as "Clear memory."
+_NEW_CONVERSATION_RE = re.compile(
+    r"(?:(?:hey|ok|okay|please|jarvis) )*"
+    r"(?:new session|(?:start )?(?:a )?new (?:conversation|chat)"
+    r"|(?:reset|clear) (?:(?:the|this|our|your) )?(?:conversation|chat|memory|session))"
+    r"(?: (?:please|jarvis|sir))*"
+)
 _NOT_A_SEND_REQUEST_RE = re.compile(
     r"\b(?:don['\u2019]?t|do not|never|without|not to)\b[^.?!]*\b(?:send|sending|telegram|share|sharing|forward)"
     r"|\bhow (?:do|can|could|would|should|to)\b"
@@ -206,6 +213,9 @@ _CORE_SYSTEM_TOOLS = {
     "system_run_command",
 }
 
+# In the order they are tried when the preferred one fails
+_BACKENDS = ("GROQ", "OPENROUTER", "GEMINI")
+
 GROQ_FALLBACK_MODELS = [
     "qwen/qwen3.8-27b",
     "openai/gpt-oss-20b",
@@ -252,19 +262,6 @@ class HybridBrainRouter:
         self.memory = memory if memory is not None else ConversationMemory(store=self.fact_store)
         self.max_tool_hops = max(1, int(max_tool_hops))
         self.emit_session_updates = bool(emit_session_updates)
-        primary_backend = "OPENROUTER" if settings.LLM_PRIMARY_PROVIDER.lower() == "openrouter" else "GROQ"
-        primary_model = settings.OPENROUTER_MODEL if primary_backend == "OPENROUTER" else settings.GROQ_MODEL
-        self.last_model_status: dict[str, Any] = {
-            "primary_backend": primary_backend,
-            "primary_model": primary_model,
-            "active_backend": primary_backend,
-            "active_model": primary_model,
-            "is_fallback": False,
-            "fallback_reason": None,
-            "latency_ms": None,
-            "updated_at": time.time(),
-        }
-
         self.groq_client = (
             groq_client
             if groq_client is not None
@@ -308,8 +305,30 @@ class HybridBrainRouter:
             )
         )
 
+        configured = settings.LLM_PRIMARY_PROVIDER.strip().upper()
+        self._primary_backend = configured if configured in _BACKENDS else "GROQ"
+        primary_backend = next(
+            (b for b in self._backend_order(self._primary_backend) if self._candidates_for_backend(b)[0] is not None),
+            self._primary_backend,
+        )
+        primary_model = self._candidates_for_backend(primary_backend)[1][0]
+        self.last_model_status: dict[str, Any] = {
+            "primary_backend": primary_backend,
+            "primary_model": primary_model,
+            "active_backend": primary_backend,
+            "active_model": primary_model,
+            "is_fallback": False,
+            "fallback_reason": None,
+            "latency_ms": None,
+            "updated_at": time.time(),
+        }
+
+    @staticmethod
+    def _backend_order(preferred: str) -> list[str]:
+        return [preferred, *(b for b in _BACKENDS if b != preferred)]
+
     def select_backend(self, stt_meta: dict[str, Any] | None, user_text: str) -> str:
-        """Choose 'GROQ' for fast daily orchestration/tools or 'OPENROUTER' for complex/diagram turns."""
+        """Choose 'OPENROUTER' for complex/diagram turns, else the main provider, else whichever one has a key."""
         meta = stt_meta or {}
         text_lower = user_text.lower()
         word_count = len(user_text.split())
@@ -322,14 +341,10 @@ class HybridBrainRouter:
             if self.openrouter_client is not None:
                 return "OPENROUTER"
 
-        if self.settings.LLM_PRIMARY_PROVIDER.lower() == "openrouter" and self.openrouter_client is not None:
-            return "OPENROUTER"
-
-        if self.groq_client is not None:
-            return "GROQ"
-        if self.openrouter_client is not None:
-            return "OPENROUTER"
-        raise RuntimeError("Neither GROQ_API_KEY nor OPENROUTER_API_KEY is configured.")
+        for backend in self._backend_order(self._primary_backend):
+            if self._candidates_for_backend(backend)[0] is not None:
+                return backend
+        raise RuntimeError("No AI model is set up: GROQ_API_KEY, OPENROUTER_API_KEY and GEMINI_API_KEY are all missing.")
 
     async def ensure_english_input(self, user_text: str) -> str:
         """Guarantee that JARVIS always receives the user's message in English (never Arabic)."""
@@ -342,7 +357,7 @@ class HybridBrainRouter:
             {"role": "user", "content": clean},
         ]
         # Prefer fast Groq or OpenRouter to translate into English before hitting JARVIS brain
-        for backend in ("GROQ", "OPENROUTER"):
+        for backend in _BACKENDS:
             try:
                 resp, _model = await self._create_completion(
                     backend,
@@ -450,11 +465,13 @@ class HybridBrainRouter:
                 "tool_calls": [],
             }
 
-        if raw_text.lower() in ("reset conversation", "clear memory", "new session"):
+        if _NEW_CONVERSATION_RE.fullmatch(" ".join(re.findall(r"\w+", raw_text.lower()))):
             self.memory.clear()
             return {
                 "english_user_text": raw_text,
-                "spoken_response": "Conversation memory cleared, Sir.",
+                "spoken_response": (
+                    "Starting a fresh conversation, Sir. Your past conversations and saved facts are still there."
+                ),
                 "hud_canvas": {"mode": "NONE"},
                 "backend_used": "LOCAL",
                 "model_used": "memory",
@@ -950,6 +967,10 @@ class HybridBrainRouter:
             )
         )
 
+        want_personal_search = want_files or any(
+            kw in q for kw in ("search my", "find my", "look up my", "remember", "did i ", "have i ", "last time")
+        )
+
         core_web_research_tools = {
             "web_search_realtime",
             "research_topic",
@@ -973,7 +994,9 @@ class HybridBrainRouter:
         for item in tools:
             t_name = str(item.get("function", {}).get("name") or "")
             srv = tool_to_server.get(t_name, "")
-            if srv == "laptop-system":
+            if want_personal_search and t_name in ("knowledge_search", "knowledge_index_folder", "memory_search"):
+                selected.append(item)
+            elif srv == "laptop-system":
                 if t_name in _CORE_SYSTEM_TOOLS or want_ui_or_pkg:
                     selected.append(item)
             elif srv == "agents-and-research":
@@ -1017,11 +1040,9 @@ class HybridBrainRouter:
                 m for m in GROQ_FALLBACK_MODELS if m != self.settings.GROQ_MODEL
             ]
         if backend == "GEMINI":
-            return self.gemini_client, [
-                self.settings.GEMINI_FLASH_MODEL,
-                self.settings.GEMINI_PRO_MODEL,
-                "gemini-2.5-flash",
-            ]
+            return self.gemini_client, list(
+                dict.fromkeys([self.settings.GEMINI_FLASH_MODEL, self.settings.GEMINI_PRO_MODEL, "gemini-2.5-flash"])
+            )
         return self.openrouter_client, [self.settings.OPENROUTER_MODEL] + [
             m for m in OPENROUTER_FALLBACK_MODELS if m != self.settings.OPENROUTER_MODEL
         ]
@@ -1033,12 +1054,7 @@ class HybridBrainRouter:
         tools: list[dict[str, Any]] | None,
         ws_broadcast_fn: WsBroadcastFn | None = None,
     ) -> tuple[Any, str, str]:
-        base_order = (
-            ["GROQ", "OPENROUTER"]
-            if preferred_backend == "GROQ"
-            else ["OPENROUTER", "GROQ"]
-        )
-        order = base_order + (["GEMINI"] if self.gemini_client is not None else [])
+        order = self._backend_order(preferred_backend)
         primary_backend = "GROQ"
         primary_model = self.settings.GROQ_MODEL
         for cand_b in order:
@@ -1063,7 +1079,7 @@ class HybridBrainRouter:
                         model_id=model_id,
                         messages=messages,
                         tools=tools,
-                        reasoning_effort="low" if backend == "GROQ" else None,
+                        reasoning_effort="low" if backend in ("GROQ", "GEMINI") else None,
                     )
                     latency_ms = round((time.perf_counter() - t_start) * 1000.0)
                     is_fallback = (backend != primary_backend) or (model_id != primary_model)
@@ -1104,12 +1120,12 @@ class HybridBrainRouter:
             "model": model_id,
             "messages": messages,
             "temperature": 0.2,
-            "max_tokens": 1536,
+            "max_tokens": 4096 if backend == "GEMINI" else 1536,  # Gemini counts its thinking too
         }
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
-        if reasoning_effort is not None and backend == "GROQ":
+        if reasoning_effort is not None and backend in ("GROQ", "GEMINI"):
             kwargs["reasoning_effort"] = reasoning_effort
 
         try:

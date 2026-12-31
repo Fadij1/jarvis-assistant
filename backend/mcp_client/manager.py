@@ -20,6 +20,7 @@ from mcp.client.stdio import stdio_client
 
 from backend.brain.safety_gate import PreExecutionSafetyGate
 from backend.config import REPO_ROOT, Settings, get_settings
+from backend.paths import expand_server_args
 from backend.state_machine import (
      VALID_TRANSITIONS,
     AssistantState,
@@ -57,12 +58,6 @@ _SLOW_TOOL_TIMEOUTS_SEC: dict[str, float] = {
     "system_analyze_screen": 90.0,
     "system_browser_search_and_capture": 90.0,
     "system_click_ui_element": 90.0,
-    # The first Google call waits for the user to sign in
-    "summarize_unread_emails": 240.0,
-    "create_gmail_draft": 240.0,
-    "send_email": 240.0,
-    "list_upcoming_calendar_events": 240.0,
-    "create_calendar_event": 240.0,
 }
 
 
@@ -89,6 +84,56 @@ class _ServerHandle:
                 await self.runner_task
 
 
+def _inline_refs(node: Any, defs: dict[str, Any], depth: int = 0) -> Any:
+    """Replace "$ref" pointers with what they point to, because the definitions aren't sent along."""
+    if isinstance(node, list):
+        return [_inline_refs(item, defs, depth) for item in node]
+    if not isinstance(node, dict):
+        return node
+    ref = node.get("$ref")
+    if isinstance(ref, str):
+        found = defs.get(ref.rsplit("/", 1)[-1])
+        if not isinstance(found, dict) or depth > 5:
+            return {"type": "object"}
+        node = {**found, **{k: v for k, v in node.items() if k != "$ref"}}
+        depth += 1
+    return {k: _inline_refs(v, defs, depth) for k, v in node.items()}
+
+
+def _compact_property(prop: dict[str, Any]) -> dict[str, Any]:
+    """Keep what the model needs to fill in one argument. An optional argument keeps its real type."""
+    kind = prop.get("type")
+    if isinstance(kind, list):
+        kinds = [k for k in kind if k != "null"]
+        prop = {**prop, "type": kinds[0]} if len(kinds) == 1 else {**prop, "anyOf": [{"type": k} for k in kinds]}
+        kind = prop["type"] if len(kinds) == 1 else None
+
+    entry: dict[str, Any] = {}
+    if kind is None:
+        options = [
+            o for o in (prop.get("anyOf") or prop.get("oneOf") or []) if isinstance(o, dict) and o.get("type") != "null"
+        ]
+        if len(options) == 1:
+            entry = _compact_property(options[0])
+        elif options:
+            entry = {"anyOf": [_compact_property(o) for o in options]}
+        else:
+            entry = {"type": "string"}
+    else:
+        entry["type"] = kind
+        if kind == "array":
+            entry["items"] = prop.get("items") or {}
+        for detail in ("properties", "required", "additionalProperties"):
+            if kind == "object" and detail in prop:
+                entry[detail] = prop[detail]
+    desc = prop.get("description")
+    if isinstance(desc, str) and desc.strip():
+        entry["description"] = desc.strip()[:90]
+    if "enum" in prop:
+        entry["enum"] = prop["enum"]
+    return entry
+
+
 def _normalize_parameters_schema(raw_schema: Any) -> dict[str, Any]:
     """Ensure tool inputSchema is a compact, valid JSON Schema object for OpenAI/Groq/OpenRouter."""
     if not isinstance(raw_schema, dict):
@@ -97,21 +142,14 @@ def _normalize_parameters_schema(raw_schema: Any) -> dict[str, Any]:
         "type": raw_schema.get("type", "object"),
         "properties": {},
     }
+    defs = {**(raw_schema.get("definitions") or {}), **(raw_schema.get("$defs") or {})}
     raw_props = raw_schema.get("properties")
     if isinstance(raw_props, dict):
-        compact_props: dict[str, Any] = {}
-        for prop_name, prop_def in raw_props.items():
-            if isinstance(prop_def, dict):
-                entry: dict[str, Any] = {"type": prop_def.get("type", "string")}
-                desc = prop_def.get("description")
-                if isinstance(desc, str) and desc.strip():
-                    entry["description"] = desc.strip()[:90]
-                if "enum" in prop_def:
-                    entry["enum"] = prop_def["enum"]
-                if "items" in prop_def:
-                    entry["items"] = prop_def["items"]
-                compact_props[str(prop_name)] = entry
-        schema["properties"] = compact_props
+        schema["properties"] = {
+            str(name): _compact_property(_inline_refs(prop, defs))
+            for name, prop in raw_props.items()
+            if isinstance(prop, dict)
+        }
     required = raw_schema.get("required")
     if isinstance(required, list) and required:
         schema["required"] = list(required)
@@ -216,7 +254,7 @@ class MCPClientPool:
 
     async def _connect_server(self, server_name: str, server_cfg: dict[str, Any]) -> bool:
         """Connect a single stdio MCP server inside its own isolated asyncio task."""
-        raw_cmd = str(server_cfg.get("command", "")).strip()
+        raw_cmd = expand_server_args([str(server_cfg.get("command", "")).strip()], [])[0]
         if not raw_cmd:
             logger.warning("MCP server '%s' has no command; skipping.", server_name)
             return False
@@ -224,6 +262,7 @@ class MCPClientPool:
         resolved_cmd = shutil.which(raw_cmd) or raw_cmd
         raw_args = server_cfg.get("args", [])
         args = [str(a) for a in raw_args] if isinstance(raw_args, list) else []
+        args = expand_server_args(args, self.settings.ALLOWLISTED_FOLDERS)
 
         env = dict(os.environ)
         extra_env = server_cfg.get("env")

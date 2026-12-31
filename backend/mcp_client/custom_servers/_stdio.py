@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import functools
 import io
 import os
 import sys
+from collections.abc import Callable
 from typing import Any
 
 
@@ -22,6 +25,20 @@ def _free_standard_input() -> None:
     os.dup2(nul, 0)
     os.close(nul)
     sys.stdin = io.TextIOWrapper(os.fdopen(connection, "rb"), encoding="utf-8")
+
+
+def background_tool(server: Any) -> Callable[[Callable[..., dict[str, Any]]], Callable[..., dict[str, Any]]]:
+    """Decorator for a slow tool: runs it in a thread, so the server can keep answering other calls meanwhile."""
+
+    def _register(fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
+        @functools.wraps(fn)
+        async def _run(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            return await asyncio.to_thread(fn, *args, **kwargs)
+
+        server.tool()(_run)
+        return fn
+
+    return _register
 
 
 def run_stdio_server(server: Any) -> None:

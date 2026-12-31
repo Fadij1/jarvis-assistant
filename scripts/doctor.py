@@ -21,6 +21,10 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+from backend.paths import ANTIGRAVITY_DATA_DIR, ANTIGRAVITY_IDE_CMD, DEFAULT_ALLOWLISTED_FOLDERS  # noqa: E402
+
 ENV_PATH = REPO_ROOT / ".env"
 ENV_EXAMPLE_PATH = REPO_ROOT / ".env.example"
 
@@ -378,7 +382,7 @@ def check_cloud_llm_and_antigravity(env_vals: dict[str, str]) -> bool:
         "API key configured" if has_gemini else "ignored / postponed",
     )
 
-    agy_bin = Path(env_vals.get("ANTIGRAVITY_BIN_PATH", "D:/Antigravity/bin/antigravity.cmd"))
+    agy_bin = Path(env_vals.get("ANTIGRAVITY_BIN_PATH") or ANTIGRAVITY_IDE_CMD)
     agy_bin_ok = agy_bin.is_file()
     _status_line(
         "PASS" if agy_bin_ok else "FAIL",
@@ -386,7 +390,7 @@ def check_cloud_llm_and_antigravity(env_vals: dict[str, str]) -> bool:
         str(agy_bin),
     )
 
-    agy_logs = Path(env_vals.get("ANTIGRAVITY_LOG_DIR", ""))
+    agy_logs = Path(env_vals.get("ANTIGRAVITY_LOG_DIR") or ANTIGRAVITY_DATA_DIR / "logs")
     agy_logs_ok = agy_logs.is_dir()
     _status_line(
         "PASS" if agy_logs_ok else "WARN",
@@ -459,7 +463,7 @@ def check_env_and_folders(env_vals: dict[str, str]) -> bool:
     if postponed_placeholders:
         _status_line("INFO", "Postponed placeholder keys in .env", ", ".join(postponed_placeholders))
 
-    folders_raw = env_vals.get("ALLOWLISTED_FOLDERS", "[]")
+    folders_raw = env_vals.get("ALLOWLISTED_FOLDERS") or json.dumps([str(f) for f in DEFAULT_ALLOWLISTED_FOLDERS])
     folders_ok = True
     try:
         folders = json.loads(folders_raw)

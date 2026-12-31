@@ -3,6 +3,7 @@
 import { Bell, TriangleAlert, VolumeX } from "lucide-react";
 import type { ModelStatusPayload, SystemMetricsPayload } from "@/hooks/useJarvisSocket";
 import { modelName } from "@/lib/labels";
+import { DragStrip, useIsDesktopApp, WindowButtons } from "@/components/WindowFrame";
 
 export interface TopBarProps {
   connected: boolean;
@@ -69,8 +70,11 @@ export function TopBar({
 }: TopBarProps) {
   const totalMb = metrics?.total_mb ?? 0;
   const usedMb = metrics?.used_mb ?? 0;
+  const isDesktopApp = useIsDesktopApp();
 
   return (
+    <>
+    {isDesktopApp && <DragStrip />}
     <header className="pointer-events-none relative z-30 flex items-start justify-between gap-3 px-4 pt-3 sm:px-6 sm:pt-4">
       <div className="pointer-events-auto flex flex-wrap items-center gap-2">
         <div className="hud-glass flex h-11 items-center gap-3 rounded-2xl px-4">
@@ -133,7 +137,9 @@ export function TopBar({
             )}
           </button>
         )}
+        {isDesktopApp && <WindowButtons />}
       </div>
     </header>
+    </>
   );
 }

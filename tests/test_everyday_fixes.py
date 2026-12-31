@@ -589,13 +589,17 @@ async def test_child_processes_and_late_imports_work_inside_a_tool_server(tmp_pa
 import subprocess, sys
 from mcp.server.fastmcp import FastMCP
 from backend.mcp_client.custom_servers._stdio import run_stdio_server
+from backend.config import REPO_ROOT
+from backend.mcp_client.custom_servers import dev_tools_helper
 from backend.mcp_client.custom_servers.dev_tools_helper import git_repo_tool
 
 mcp = FastMCP("t")
+REPO = str(REPO_ROOT)
+dev_tools_helper._resolve_allowed_workspace = lambda *_a: REPO_ROOT  # wherever this copy lives
 
 @mcp.tool()
 async def check() -> dict:
-    log = await git_repo_tool("log")  # loads the research engine, and numpy with it, on first use
+    log = await git_repo_tool("log", REPO)  # loads the research engine, and numpy with it, on first use
     child = subprocess.run([sys.executable, "-c", "print('child')"], capture_output=True, text=True, timeout=10)
     return {"git": log["status"], "child": child.stdout.strip(), "numpy": "numpy" in sys.modules}
 

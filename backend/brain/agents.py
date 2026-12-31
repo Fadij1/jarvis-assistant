@@ -10,10 +10,13 @@ import re
 import sqlite3
 import threading
 import time
+import types
 import uuid
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, get_type_hints
+from typing import Any, Union, get_args, get_origin, get_type_hints
+
+from pydantic import TypeAdapter
 
 from backend.brain import research_engine
 from backend.brain.safety_gate import PreExecutionSafetyGate
@@ -214,19 +217,18 @@ BUILTIN_AGENTS: dict[str, dict[str, Any]] = {
 }
 
 
-def _py_type_to_json(ann: Any) -> str:
-    s = str(ann).lower()
-    if "bool" in s:
-        return "boolean"
-    if "int" in s:
-        return "integer"
-    if "float" in s:
-        return "number"
-    if "list" in s:
-        return "array"
-    if "dict" in s:
-        return "object"
-    return "string"
+def _json_schema_for(ann: Any) -> dict[str, Any]:
+    """JSON schema of a tool argument, including what its lists contain."""
+    if get_origin(ann) in (Union, types.UnionType):
+        options = [a for a in get_args(ann) if a is not type(None)]
+        if len(options) == 1:
+            ann = options[0]
+    if ann is inspect.Parameter.empty or ann is Any:
+        return {"type": "string"}
+    try:
+        return TypeAdapter(ann).json_schema()
+    except Exception:  # noqa: BLE001
+        return {"type": "string"}
 
 
 def _build_openai_tool_schema(tool_name: str, fn: Callable[..., Any]) -> dict[str, Any]:
@@ -238,18 +240,14 @@ def _build_openai_tool_schema(tool_name: str, fn: Callable[..., Any]) -> dict[st
     props: dict[str, Any] = {}
     required: list[str] = []
     for pname, param in sig.parameters.items():
-        jtype = _py_type_to_json(hints.get(pname, param.annotation))
-        entry: dict[str, Any] = {"type": jtype}
-        if jtype == "array":
-            entry["items"] = {"type": "string"}
-        props[pname] = entry
+        props[pname] = _json_schema_for(hints.get(pname, param.annotation))
         if param.default is inspect.Parameter.empty:
             required.append(pname)
     return {
         "type": "function",
         "function": {
             "name": tool_name,
-            "description": (inspect.getdoc(fn) or tool_name)[:200],
+            "description": (inspect.getdoc(fn) or tool_name)[:600],
             "parameters": {
                 "type": "object",
                 "properties": props,

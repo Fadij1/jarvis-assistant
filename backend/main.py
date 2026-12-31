@@ -588,9 +588,10 @@ class JarvisOrchestrator:
         ref_time = speech_started_at if speech_started_at is not None else time.monotonic()
         return ref_time <= self._conversation_expires_at
 
-    def _is_self_echo(self, transcript: str) -> bool:
+    def _is_self_echo(self, transcript: str, speech_started_at: float | None = None) -> bool:
         """Guard against laptop speaker playback of JARVIS's own voice triggering a follow-up turn."""
-        if not self._last_spoken_text or time.monotonic() > self._last_spoken_until:
+        heard_at = time.monotonic() if speech_started_at is None else speech_started_at
+        if not self._last_spoken_text or heard_at > self._last_spoken_until:
             return False
         cand_tokens = re.findall(r"[a-z0-9\u0600-\u06FF]+", transcript.lower())
         if len(cand_tokens) < 3:
@@ -724,7 +725,7 @@ class JarvisOrchestrator:
                         user_text = remainder
                         stt_meta = {**stt_meta, "text": user_text}
                     elif followup_active:
-                        if self._is_self_echo(user_text):
+                        if self._is_self_echo(user_text, speech_started_at):
                             logger.debug("Ignored speaker echo during follow-up window: %r", user_text)
                             return
                         logger.info("Follow-up conversation utterance accepted without wake word: %r", user_text)
@@ -891,6 +892,7 @@ class JarvisOrchestrator:
             self.wake_engine.set_speaking(True)
 
         play_locally = True
+        tts_summary: dict[str, Any] = {}
         try:
             async with self._ws_lock:
                 play_locally = len(self.ws_clients) == 0
@@ -907,11 +909,11 @@ class JarvisOrchestrator:
                 self.wake_engine.set_speaking(False)
 
         if self.state_machine.state == AssistantState.SPEAKING:
-            est_playback_sec = (
-                0.0
-                if play_locally
-                else min(20.0, max(1.0, len(spoken_text.split()) * 0.42))
-            )
+            # The HUD is still playing what was just sent, and until it's done he can hear himself
+            est_playback_sec = 0.0
+            if not play_locally:
+                measured = (tts_summary or {}).get("playback_left_sec")
+                est_playback_sec = max(1.0, len(spoken_text.split()) * 0.42) if measured is None else float(measured)
             self._last_spoken_until = time.monotonic() + est_playback_sec + 1.0
             followup_timeout = self._arm_followup_window(extra_playback_sec=est_playback_sec)
             idle_payload: dict[str, Any] = {}
@@ -926,6 +928,9 @@ class JarvisOrchestrator:
             msg = json.loads(raw_message)
         except json.JSONDecodeError:
             logger.debug("Ignored invalid JSON over /ws/hud: %r", raw_message)
+            return
+        if not isinstance(msg, dict):
+            logger.debug("Ignored a message over /ws/hud that isn't an object: %r", raw_message)
             return
 
         action = str(msg.get("action") or msg.get("event") or "").upper()
@@ -1230,6 +1235,8 @@ def create_app(orchestrator: JarvisOrchestrator | None = None) -> FastAPI:
             "http://127.0.0.1:3000",
             "http://localhost:3001",
             "tauri://localhost",
+            "http://tauri.localhost",  # the desktop app on Windows
+            "https://tauri.localhost",
         ],
         allow_credentials=True,
         allow_methods=["*"],
@@ -1295,8 +1302,10 @@ def create_app(orchestrator: JarvisOrchestrator | None = None) -> FastAPI:
     async def api_antigravity_session(session: AntigravitySessionUpdateRequest) -> dict[str, Any]:
         return await orch.handle_antigravity_session_update(session)
 
+    # The routes below are plain functions on purpose: they read files, databases or the network, and FastAPI
+    # runs plain functions in a thread. As "async def" they would freeze JARVIS, voice included, until done.
     @fastapi_app.get("/api/memory")
-    async def api_get_memory(project: str | None = None) -> dict[str, Any]:
+    def api_get_memory(project: str | None = None) -> dict[str, Any]:
         return {
             "facts": orch.fact_store.get_all_facts(project=project),
             "projects": orch.fact_store.get_projects(),
@@ -1306,7 +1315,7 @@ def create_app(orchestrator: JarvisOrchestrator | None = None) -> FastAPI:
         }
 
     @fastapi_app.post("/api/memory/facts")
-    async def api_upsert_fact(body: dict[str, Any]) -> dict[str, Any]:
+    def api_upsert_fact(body: dict[str, Any]) -> dict[str, Any]:
         ok = orch.fact_store.upsert_fact(
             key=str(body.get("key") or ""),
             value=str(body.get("value") or ""),
@@ -1317,25 +1326,25 @@ def create_app(orchestrator: JarvisOrchestrator | None = None) -> FastAPI:
         return {"status": "ok" if ok else "error"}
 
     @fastapi_app.delete("/api/memory/facts/{fact_key}")
-    async def api_delete_fact(fact_key: str) -> dict[str, Any]:
-        deleted = orch.fact_store.delete_fact(fact_key)
+    def api_delete_fact(fact_key: str, project: str | None = None) -> dict[str, Any]:
+        deleted = orch.fact_store.delete_fact(fact_key, project)
         return {"status": "ok" if deleted else "not_found", "deleted": deleted}
 
     @fastapi_app.get("/api/memory/search")
-    async def api_search_memory(q: str = "", project: str | None = None) -> dict[str, Any]:
+    def api_search_memory(q: str = "", project: str | None = None) -> dict[str, Any]:
         return orch.fact_store.semantic_search(q, project=project, include_conversations=True, limit=10)
 
     @fastapi_app.post("/api/memory/daily-summary")
-    async def api_daily_summary(body: dict[str, Any] | None = None) -> dict[str, Any]:
+    def api_daily_summary(body: dict[str, Any] | None = None) -> dict[str, Any]:
         date_str = str((body or {}).get("date") or "").strip() or None
         return orch.fact_store.generate_daily_summary(date_str=date_str, force_refresh=True)
 
     @fastapi_app.get("/api/memory/history")
-    async def api_memory_history(limit: int = 30) -> dict[str, Any]:
+    def api_memory_history(limit: int = 30) -> dict[str, Any]:
         return {"turns": orch.fact_store.get_recent_turns(limit=max(1, min(100, limit)))}
 
     @fastapi_app.get("/api/agents")
-    async def api_agents_overview() -> dict[str, Any]:
+    def api_agents_overview() -> dict[str, Any]:
         from backend.brain.agents import AgentOrchestratorStore
         from backend.brain.research_engine import WebMonitorStore
 
@@ -1357,7 +1366,7 @@ def create_app(orchestrator: JarvisOrchestrator | None = None) -> FastAPI:
             mon_store.close()
 
     @fastapi_app.post("/api/agents/custom")
-    async def api_create_custom_agent(body: dict[str, Any]) -> dict[str, Any]:
+    def api_create_custom_agent(body: dict[str, Any]) -> dict[str, Any]:
         from backend.brain.agents import AgentOrchestratorStore
 
         ag_store = AgentOrchestratorStore()
@@ -1384,7 +1393,7 @@ def create_app(orchestrator: JarvisOrchestrator | None = None) -> FastAPI:
             mon_store.close()
 
     @fastapi_app.get("/api/files")
-    async def api_files_browse(path: str = "") -> dict[str, Any]:
+    def api_files_browse(path: str = "") -> dict[str, Any]:
         roots = [
             str(Path(r).expanduser().resolve())
             for r in orch.settings.ALLOWLISTED_FOLDERS
@@ -1405,13 +1414,17 @@ def create_app(orchestrator: JarvisOrchestrator | None = None) -> FastAPI:
         return {"roots": roots, "current_path": str(target), "entries": entries}
 
     @fastapi_app.get("/api/files/preview")
-    async def api_files_preview(path: str) -> dict[str, Any]:
+    def api_files_preview(path: str) -> dict[str, Any]:
         from backend.brain.knowledge_base import extract_document_data
 
         target = Path(path.strip()).expanduser().resolve()
         if not orch.safety_gate.is_within_allowlisted_folder(target) or not target.is_file():
             return {"status": "ERROR", "error": "File is outside allowlisted folders or missing."}
-        data = extract_document_data(target)
+        try:
+            data = extract_document_data(target)
+        except Exception as exc:  # noqa: BLE001
+            logger.info("Preview of %s failed: %s", target.name, exc)
+            return {"status": "ERROR", "name": target.name, "error": "This file is damaged or password protected."}
         return {
             "status": data.get("status"),
             "name": target.name,
@@ -1537,8 +1550,14 @@ def create_app(orchestrator: JarvisOrchestrator | None = None) -> FastAPI:
                 await websocket.send_text(session_env.to_json())
 
             while True:
-                raw_msg = await websocket.receive_text()
-                await orch.handle_hud_message(raw_msg)
+                try:
+                    raw_msg = await websocket.receive_text()
+                except KeyError:
+                    continue  # binary data, which the HUD never sends
+                try:
+                    await orch.handle_hud_message(raw_msg)
+                except Exception as exc:  # noqa: BLE001 - one bad message mustn't cost the HUD its connection
+                    logger.warning("Could not handle a HUD message: %s", exc)
         except WebSocketDisconnect:
             pass
         finally:

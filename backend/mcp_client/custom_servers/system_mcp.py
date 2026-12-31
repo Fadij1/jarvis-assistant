@@ -30,21 +30,12 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from backend.mcp_client.custom_servers._stdio import run_stdio_server  # noqa: E402
+from backend.mcp_client.custom_servers._stdio import background_tool, run_stdio_server  # noqa: E402
+from backend.mcp_client.custom_servers._volume import open_speakers  # noqa: E402
+from backend.paths import WORKSPACE_DIR  # noqa: E402
 
 mcp = FastMCP("laptop-system")
-
-
-def _background_tool(fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
-    """Register a slow tool that runs in a thread, so the server can keep answering other calls meanwhile."""
-
-    @functools.wraps(fn)
-    async def _run(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        return await asyncio.to_thread(fn, *args, **kwargs)
-
-    mcp.tool()(_run)
-    return fn
-
+_background_tool = background_tool(mcp)
 
 # Win32 Virtual-Key Codes for media & volume control
 _VK_MAP: dict[str, int] = {
@@ -63,7 +54,7 @@ _KEYEVENTF_KEYUP = 0x0002
 _CF_UNICODETEXT = 13
 _GMEM_MOVEABLE = 0x0002
 
-_SCREENSHOT_DIR = Path("C:/Users/fadij/Desktop/JarvisWorkspace/screenshots")
+_SCREENSHOT_DIR = WORKSPACE_DIR / "screenshots"
 
 _ALLOWLISTED_APPS: dict[str, list[str]] = {
     "notepad": ["notepad.exe"],
@@ -322,7 +313,22 @@ def _append_open_target(cmd: list[str], target: str) -> str | None:
     return None
 
 
+def _is_console_program(exe: str) -> bool:
+    """True for programs that live in a terminal window, such as cmd and PowerShell."""
+    try:
+        with open(shutil.which(exe) or exe, "rb") as fh:
+            header = fh.read(4096)
+        pe = int.from_bytes(header[0x3C:0x40], "little")
+        return header[pe : pe + 4] == b"PE\0\0" and int.from_bytes(header[pe + 92 : pe + 94], "little") == 3
+    except OSError:
+        return False
+
+
 def _spawn_detached(cmd: list[str], cwd: str | None = None) -> subprocess.Popen[bytes]:
+    runs_hidden_helper = len(cmd) > 1 and cmd[1].lower() == "/c"  # cmd.exe used only to start something else
+    if os.name == "nt" and not runs_hidden_helper and _is_console_program(cmd[0]):
+        # Needs a window of its own, with its input and output left connected to it
+        return subprocess.Popen(cmd, cwd=cwd, stdin=None, creationflags=subprocess.CREATE_NEW_CONSOLE)
     return subprocess.Popen(
         cmd,
         cwd=cwd,
@@ -412,7 +418,7 @@ def system_open_app(app_name: str, target_path: str = "") -> dict[str, Any]:
         cmd = list(cmd_template)
         resolved_exe = shutil.which(cmd[0]) or cmd[0]
         cmd[0] = resolved_exe
-        start_folder: str | None = None
+        start_folder = str(Path.home()) if key in _SHELL_APPS else None
         if clean_target and key in _SHELL_APPS:
             # A shell would run its arguments, so it only ever gets a folder to start in
             if not Path(clean_target).is_dir():
@@ -558,8 +564,10 @@ def system_open_url(url: str, browser: str = "") -> dict[str, Any]:
 
 @mcp.tool()
 def system_media_control(action: str) -> dict[str, Any]:
-    """Trigger Windows media playback keys. Valid action values: play_pause, next_track, prev_track, stop, volume_up, volume_down, mute."""
+    """Trigger Windows media playback keys. Valid action values: play_pause, next_track, prev_track, stop, volume_up, volume_down, mute, unmute."""
     norm = action.strip().lower()
+    if norm in ("mute", "unmute"):
+        return system_volume_control(norm)  # the mute key only toggles, so it could turn the sound back on
     vk = _VK_MAP.get(norm)
     if vk is None:
         return {
@@ -580,33 +588,28 @@ def system_volume_control(
 ) -> dict[str, Any]:
     """Adjust Windows master audio volume. Valid action values: set (0..100), up, down, mute, unmute."""
     norm = action.strip().lower()
-    if norm == "mute":
-        _tap_vk(_VK_MAP["mute"], times=1)
-        return {"status": "SUCCESS", "action": "mute"}
-    if norm == "unmute":
-        _tap_vk(_VK_MAP["volume_up"], times=1)
-        return {"status": "SUCCESS", "action": "unmute"}
-    if norm == "up":
-        steps = max(1, min(50, int(step_count)))
-        _tap_vk(_VK_MAP["volume_up"], times=steps)
-        return {"status": "SUCCESS", "action": "up", "steps": steps}
-    if norm == "down":
-        steps = max(1, min(50, int(step_count)))
-        _tap_vk(_VK_MAP["volume_down"], times=steps)
-        return {"status": "SUCCESS", "action": "down", "steps": steps}
-    if norm == "set":
-        target = 50 if level is None else max(0, min(100, int(level)))
-        # Reset to 0 (50 steps of 2%) then step up to target // 2
-        _tap_vk(_VK_MAP["volume_down"], times=50)
-        up_steps = round(target / 2.0)
-        if up_steps > 0:
-            _tap_vk(_VK_MAP["volume_up"], times=up_steps)
-        return {"status": "SUCCESS", "action": "set", "level": target}
-    return {
-        "status": "ERROR",
-        "action": action,
-        "error": "Valid actions are: set, up, down, mute, unmute.",
-    }
+    if norm not in ("set", "up", "down", "mute", "unmute"):
+        return {
+            "status": "ERROR",
+            "action": action,
+            "error": "Valid actions are: set, up, down, mute, unmute.",
+        }
+    try:
+        with open_speakers() as speakers:
+            if norm in ("mute", "unmute"):
+                speakers.muted = norm == "mute"
+            else:
+                if norm == "set":
+                    target = 50 if level is None else max(0, min(100, int(level)))
+                else:
+                    change = 2 * max(1, min(50, int(step_count)))
+                    target = max(0, min(100, speakers.level + (change if norm == "up" else -change)))
+                speakers.level = target
+                if target > 0 and norm != "down":
+                    speakers.muted = False
+            return {"status": "SUCCESS", "action": norm, "level": speakers.level, "muted": speakers.muted}
+    except OSError as exc:
+        return {"status": "ERROR", "action": norm, "error": f"Couldn't reach the speakers: {exc}"}
 
 
 @mcp.tool()
@@ -813,7 +816,7 @@ def _ensure_dpi_awareness() -> None:
 
 @mcp.tool()
 def system_take_screenshot(filename: str = "") -> dict[str, Any]:
-    """Capture a fresh PNG screenshot of the primary screen into C:/Users/fadij/Desktop/JarvisWorkspace/screenshots/."""
+    """Capture a fresh PNG screenshot of the primary screen into the JarvisWorkspace/screenshots folder on the Desktop."""
     _SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
     safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", filename.strip()).strip("_")
     if not safe_name:
@@ -1146,14 +1149,51 @@ def _enumerate_top_windows() -> list[dict[str, Any]]:
     return windows
 
 
+_APP_NICKNAMES = {
+    "files": "file explorer",
+    "vs code": "visual studio code",
+    "vscode": "visual studio code",
+    "browser": "microsoft edge",
+    "task manager": "taskmgr",
+}
+_WINDOW_FILLER_RE = re.compile(r"\b(?:the|my|app|application|window|program)\b")
+
+
 def _find_matching_window(window_query: str) -> dict[str, Any] | None:
-    q = (window_query or "").strip().lower()
-    if not q:
+    """Find the window the user means. "Chrome" is Chrome itself, not a page or file that mentions it."""
+    raw = (window_query or "").strip().lower()
+    query = _normalize_app_token(_WINDOW_FILLER_RE.sub(" ", raw).removesuffix(".exe"))
+    if not query:
+        query = _normalize_app_token(raw)
+    if not raw:
         return None
-    for w in _enumerate_top_windows():
-        if q in w["title"].lower() or q in (w["process_name"] or "").lower():
-            return w
-    return None
+    query = _APP_NICKNAMES.get(query, query)
+    words = set(query.split())
+    app_names = {_normalize_app_token(n) for n in _KNOWN_APP_NAMES.values()}
+    app_names |= {_normalize_app_token(Path(n).stem) for n in _KNOWN_APP_NAMES}
+    names_an_app = bool(words) and any(words <= set(name.split()) for name in app_names)
+
+    def _rank(window: dict[str, Any]) -> int | None:
+        process = (window["process_name"] or "").lower()
+        title = window["title"].lower()
+        plain_title = _normalize_app_token(title)
+        names = {_normalize_app_token(Path(process).stem), _normalize_app_token(_KNOWN_APP_NAMES.get(process, ""))}
+        if process == "applicationframehost.exe":
+            names = {plain_title}  # Store apps such as Calculator share this one process
+        if query and query in names:
+            return 0
+        if words and any(words <= set(name.split()) for name in names):
+            return 1
+        if names_an_app:
+            return None
+        if query and query == plain_title:
+            return 2
+        if words and words <= set(_normalize_app_token(title.rsplit(" - ", 1)[-1]).split()):
+            return 3
+        return 4 if raw in title or (query and query in plain_title) else None
+
+    ranked = [(rank, window) for window in _enumerate_top_windows() if (rank := _rank(window)) is not None]
+    return min(ranked, key=lambda pair: pair[0])[1] if ranked else None
 
 
 _KNOWN_APP_NAMES: dict[str, str] = {
@@ -1665,6 +1705,11 @@ async def system_get_weather(location: str = "") -> dict[str, Any]:
         return {"status": "ERROR", "location": location or "Local", "error": str(exc)}
 
 
+# Both stay well inside the time limits these tools get in mcp_client/manager.py
+_INDEX_BUDGET_SEC = 420.0
+_FIRST_SEARCH_INDEX_BUDGET_SEC = 150.0
+
+
 @_background_tool
 def knowledge_index_folder(folder_path: str = "") -> dict[str, Any]:
     """Index text, markdown, code, and Office/PDF files into JARVIS's local SQLite knowledge base."""
@@ -1683,17 +1728,33 @@ def knowledge_index_folder(folder_path: str = "") -> dict[str, Any]:
     kb = LocalKnowledgeBase()
     try:
         if target is not None:
-            return kb.index_folder(target)
-        roots = [Path(r).expanduser().resolve() for r in get_settings().ALLOWLISTED_FOLDERS if Path(r).expanduser().is_dir()]
-        results = [kb.index_folder(r, max_files=250) for r in roots]
-        return {
-            "status": "SUCCESS",
-            "indexed_roots": [str(r) for r in roots],
-            "total_indexed_files": kb.total_files(),
-            "details": results,
-        }
+            return kb.index_folder(target, time_budget_sec=_INDEX_BUDGET_SEC)
+        return _index_allowed_folders(kb, _INDEX_BUDGET_SEC)
     finally:
         kb.close()
+
+
+def _index_allowed_folders(kb: Any, budget_sec: float) -> dict[str, Any]:
+    """Index every allowed folder within one shared time budget."""
+    from backend.config import get_settings
+
+    deadline = time.monotonic() + budget_sec
+    roots = [Path(r).expanduser().resolve() for r in get_settings().ALLOWLISTED_FOLDERS if Path(r).expanduser().is_dir()]
+    results = [kb.index_folder(r, time_budget_sec=max(0.0, deadline - time.monotonic())) for r in roots]
+    complete = all(r.get("complete", True) for r in results)
+    summary: dict[str, Any] = {
+        "status": "SUCCESS",
+        "indexed_roots": [str(r) for r in roots],
+        "complete": complete,
+        "indexed_new": sum(int(r.get("indexed_new") or 0) for r in results),
+        "updated": sum(int(r.get("updated") or 0) for r in results),
+        "removed": sum(int(r.get("removed") or 0) for r in results),
+        "total_indexed_files": kb.total_files(),
+        "details": results,
+    }
+    if not complete:
+        summary["note"] = "Not everything is indexed yet. Run this again to carry on from here."
+    return summary
 
 
 @_background_tool
@@ -1704,7 +1765,7 @@ def knowledge_search(query: str, max_results: int = 5) -> dict[str, Any]:
     kb = LocalKnowledgeBase()
     try:
         if kb.total_files() == 0:
-            knowledge_index_folder("")
+            _index_allowed_folders(kb, _FIRST_SEARCH_INDEX_BUDGET_SEC)
         hits = kb.search(query, max_results=max_results)
         return {
             "status": "SUCCESS",
@@ -2153,7 +2214,7 @@ async def system_browser_search_and_capture(
             "tab_kept_open": True,
         }
 
-    profile_dir = (Path("C:/Users/fadij/Desktop/JarvisWorkspace") / f".browser_{browser_kind}_profile").resolve()
+    profile_dir = (WORKSPACE_DIR / f".browser_{browser_kind}_profile").resolve()
     profile_dir.mkdir(parents=True, exist_ok=True)
 
     if not cdp_ready:

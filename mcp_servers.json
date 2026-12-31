@@ -5,52 +5,50 @@
       "args": [
         "-y",
         "@modelcontextprotocol/server-filesystem",
-        "C:/Users/fadij/Desktop/JarvisWorkspace",
-        "C:/Users/fadij/Desktop/Projects",
-        "C:/Users/fadij/Documents/JarvisNotes"
+        "${ALLOWLISTED_FOLDERS}"
       ],
       "env": {}
     },
     "laptop-system": {
-      "command": "C:/Users/fadij/Desktop/jarvis-assistant/.venv/Scripts/python.exe",
+      "command": "${PYTHON}",
       "args": [
-        "C:/Users/fadij/Desktop/jarvis-assistant/backend/mcp_client/custom_servers/system_mcp.py"
+        "${REPO_ROOT}/backend/mcp_client/custom_servers/system_mcp.py"
       ],
       "env": {}
     },
     "google-workspace": {
-      "command": "C:/Users/fadij/Desktop/jarvis-assistant/.venv/Scripts/python.exe",
+      "command": "${PYTHON}",
       "args": [
-        "C:/Users/fadij/Desktop/jarvis-assistant/backend/mcp_client/custom_servers/workspace_mcp.py"
+        "${REPO_ROOT}/backend/mcp_client/custom_servers/workspace_mcp.py"
       ],
       "env": {}
     },
     "antigravity-ide": {
-      "command": "C:/Users/fadij/Desktop/jarvis-assistant/.venv/Scripts/python.exe",
+      "command": "${PYTHON}",
       "args": [
-        "C:/Users/fadij/Desktop/jarvis-assistant/backend/mcp_client/custom_servers/antigravity_mcp.py"
+        "${REPO_ROOT}/backend/mcp_client/custom_servers/antigravity_mcp.py"
       ],
       "env": {}
     },
     "intelligence-docs-memory": {
-      "command": "C:/Users/fadij/Desktop/jarvis-assistant/.venv/Scripts/python.exe",
+      "command": "${PYTHON}",
       "args": [
-        "C:/Users/fadij/Desktop/jarvis-assistant/backend/mcp_client/custom_servers/intelligence_mcp.py"
+        "${REPO_ROOT}/backend/mcp_client/custom_servers/intelligence_mcp.py"
       ],
       "env": {}
     },
     "agents-and-research": {
-      "command": "C:/Users/fadij/Desktop/jarvis-assistant/.venv/Scripts/python.exe",
+      "command": "${PYTHON}",
       "args": [
-        "C:/Users/fadij/Desktop/jarvis-assistant/backend/mcp_client/custom_servers/agents_research_mcp.py"
+        "${REPO_ROOT}/backend/mcp_client/custom_servers/agents_research_mcp.py"
       ],
       "env": {}
     },
     "whatsapp": {
       "disabled": true,
-      "command": "C:/Users/fadij/Desktop/jarvis-assistant/.venv/Scripts/python.exe",
+      "command": "${PYTHON}",
       "args": [
-        "C:/Users/fadij/Desktop/jarvis-assistant/services/whatsapp-mcp/whatsapp-mcp-server/main.py"
+        "${REPO_ROOT}/services/whatsapp-mcp/whatsapp-mcp-server/main.py"
       ],
       "env": {}
     }

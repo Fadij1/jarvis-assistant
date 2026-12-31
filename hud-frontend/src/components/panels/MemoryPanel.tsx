@@ -40,6 +40,8 @@ const TABS: { id: MemoryTab; label: string }[] = [
 const CATEGORIES = ["preference", "profile", "workspace", "reminder", "general"];
 
 const readable = (key: string) => key.replace(/_/g, " ");
+/** Two projects can each have a fact with the same name, so the name alone doesn't identify it. */
+const factId = (fact: FactItem) => `${fact.project || "global"}/${fact.key}`;
 
 function Exchange({ when, user, assistant }: { when: string; user: string; assistant: string }) {
   return (
@@ -131,14 +133,16 @@ export function MemoryPanel() {
     });
   };
 
-  const deleteFact = (key: string) => {
-    if (confirmKey !== key) {
-      setConfirmKey(key);
+  const deleteFact = (fact: FactItem) => {
+    if (confirmKey !== factId(fact)) {
+      setConfirmKey(factId(fact));
       return;
     }
     setConfirmKey(null);
     void run(async () => {
-      await backendJson(`/api/memory/facts/${encodeURIComponent(key)}`, { method: "DELETE" });
+      await backendJson(`/api/memory/facts/${encodeURIComponent(fact.key)}?project=${encodeURIComponent(fact.project || "global")}`, {
+        method: "DELETE",
+      });
       await load();
     });
   };
@@ -191,8 +195,11 @@ export function MemoryPanel() {
             <PanelMessage>Nothing found for &ldquo;{query}&rdquo;. Try fewer or different words.</PanelMessage>
           )}
           {hits.facts.map((f) => (
-            <div key={`f-${f.key}`} className="hud-row px-3 py-2.5 text-[13px]">
-              <p className="text-slate-300">{readable(f.key)}</p>
+            <div key={factId(f)} className="hud-row px-3 py-2.5 text-[13px]">
+              <p className="text-slate-300">
+                {readable(f.key)}
+                {f.project && f.project !== "global" ? ` (${f.project})` : ""}
+              </p>
               <p dir="auto" className="text-white">
                 {f.value}
               </p>
@@ -293,7 +300,7 @@ export function MemoryPanel() {
                   </li>
                 )}
                 {visibleFacts.map((f) => (
-                  <li key={f.key} className="hud-row flex items-start gap-2 py-2.5 pl-3 pr-1.5">
+                  <li key={factId(f)} className="hud-row flex items-start gap-2 py-2.5 pl-3 pr-1.5">
                     <div className="min-w-0 flex-1">
                       <p className="text-xs text-slate-400">
                         {readable(f.key)}
@@ -303,18 +310,18 @@ export function MemoryPanel() {
                         {f.value}
                       </p>
                     </div>
-                    {confirmKey === f.key ? (
+                    {confirmKey === factId(f) ? (
                       <button
                         type="button"
                         autoFocus
-                        onClick={() => deleteFact(f.key)}
+                        onClick={() => deleteFact(f)}
                         onBlur={() => setConfirmKey(null)}
                         className="hud-btn !border-rose-400/70 !text-rose-100"
                       >
                         Delete
                       </button>
                     ) : (
-                      <button type="button" onClick={() => deleteFact(f.key)} aria-label={`Delete ${readable(f.key)}`} className="hud-icon-btn">
+                      <button type="button" onClick={() => deleteFact(f)} aria-label={`Delete ${readable(f.key)}`} className="hud-icon-btn">
                         <Trash2 className="h-4 w-4" />
                       </button>
                     )}

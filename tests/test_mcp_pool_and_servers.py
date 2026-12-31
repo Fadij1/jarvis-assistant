@@ -10,6 +10,7 @@ import pytest
 
 from backend.brain.safety_gate import PreExecutionSafetyGate
 from backend.config import Settings
+from backend.paths import WORKSPACE_DIR
 from backend.mcp_client.manager import MCPClientPool
 from backend.state_machine import AssistantState, JarvisStateMachine
 
@@ -74,7 +75,7 @@ async def test_mcp_client_pool_discovery_filesystem_and_system_tools() -> None:
         assert "JarvisNotes" in allowed_text
 
         # 4. Verify write_file inside allowlisted root executes WITHOUT confirmation prompt
-        workspace_root = Path("C:/Users/fadij/Desktop/JarvisWorkspace")
+        workspace_root = WORKSPACE_DIR
         test_note = workspace_root / "_jarvis_mcp_test_note.txt"
         moved_note = workspace_root / "_jarvis_mcp_test_note_moved.txt"
         try:
@@ -92,7 +93,7 @@ async def test_mcp_client_pool_discovery_filesystem_and_system_tools() -> None:
             # 5. Path traversal / outside-root access rejection
             outside_read = await pool.call_tool(
                 "read_file",
-                {"path": "C:/Users/fadij/Desktop/JarvisWorkspace/../outside_secret.txt"},
+                {"path": f"{WORKSPACE_DIR.as_posix()}/../outside_secret.txt"},
             )
             assert outside_read["status"] == "ERROR"
 

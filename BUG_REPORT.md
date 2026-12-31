@@ -1,53 +1,8 @@
 # JARVIS bug report
 
-31 December 2026, branch `Fady` (including the uncommitted work). Bugs 1 to 18 and 35 are fixed; the other 30 are still open.
+31 December 2026, branch `Fady` (including the uncommitted work). All 49 bugs are fixed. The tables below say what each one was and what happens now.
 
 **Tested** means I reproduced it with a small script, using fake data. **Read** means I found it in the code but haven't triggered it.
-
-## Fix first: wrong or lost data
-
-| # | What happens | Where | Proof |
-|---|---|---|---|
-| 19 | Excel → CSV keeps only the first 500 rows and still reports success. | [knowledge_base.py](backend/brain/knowledge_base.py:153), [intelligence_mcp.py](backend/mcp_client/custom_servers/intelligence_mcp.py:426) | Tested |
-| 20 | Saying "new session" permanently deletes **all** conversation history. "Clear memory." with a full stop, which is how speech arrives, does nothing. | [router.py](backend/brain/router.py:453), [memory.py](backend/brain/memory.py:680) | Tested |
-| 21 | The same fact name in two projects overwrites the first one. Updating a project fact by voice moves it to General. | [memory.py](backend/brain/memory.py:103), [prompts.py](backend/brain/prompts.py:129) | Tested |
-| 22 | File search indexes only the first 600 files in a folder, however often you re-run it. Deleted files stay in the results. | [knowledge_base.py](backend/brain/knowledge_base.py:249) | Tested |
-| 23 | Reports written by an agent come out **empty** but are reported as successful. | [agents.py](backend/brain/agents.py:244) | Tested |
-| 24 | Report writer: crashes on `<` in PDF text, `/` in an Excel title, or uneven Word tables. Leaves tables out of PDF and Markdown. Asking for `report.pdf` gives `report.docx`. | [intelligence_mcp.py](backend/mcp_client/custom_servers/intelligence_mcp.py:236) | Tested (PDF tables read) |
-| 25 | Converting a file silently overwrites an existing file with the same name. | [intelligence_mcp.py](backend/mcp_client/custom_servers/intelligence_mcp.py:394) | Tested |
-
-## Antigravity, agents and AI models
-
-| # | What happens | Where | Proof |
-|---|---|---|---|
-| 26 | If you give the task before choosing the project, the task is forgotten. | [antigravity_mcp.py](backend/mcp_client/custom_servers/antigravity_mcp.py:886) | Tested |
-| 27 | Asking for "xhigh" effort when the model lacks it silently uses the **lowest** one. | [antigravity_mcp.py](backend/mcp_client/custom_servers/antigravity_mcp.py:275) | Tested |
-| 28 | JARVIS asks you to choose Argon, Hydrogen, Neon or 3.8 Flash, but `agy` listed Neon, Carbon, Helium and Hydrogen today. | [prompts.py](backend/brain/prompts.py:23), [config.py](backend/config.py:178) | Seen once |
-| 29 | If the backend restarts during an Antigravity task, that task shows "Working" forever. | [antigravity_mcp.py](backend/mcp_client/custom_servers/antigravity_mcp.py:1103) | Read |
-| 30 | If the coding agent can't find a project, it works on the JARVIS project itself. | [dev_tools_helper.py](backend/mcp_client/custom_servers/dev_tools_helper.py:63) | Tested |
-| 31 | Optional list settings are described to the AI as plain text, so it can send the wrong thing. | [manager.py](backend/mcp_client/manager.py:105) | Tested |
-| 32 | JARVIS is told to use a tool called `fact_check_claim`; the real name is `research_fact_check`. | [prompts.py](backend/brain/prompts.py:18) | Read |
-| 33 | "Search my notes…" doesn't give him the file search tool. | [router.py](backend/brain/router.py:925) | Tested |
-| 34 | With only a Gemini key set up, every request fails. | [router.py](backend/brain/router.py:328) | Tested |
-
-## Speed, desktop app and smaller issues
-
-| # | What happens | Where | Proof |
-|---|---|---|---|
-| 36 | "Summarize today" and previewing big files freeze the whole backend, voice included, until they finish. | [main.py](backend/main.py:1331) | Read |
-| 37 | On replies longer than about 20 seconds, he may hear his own voice and answer himself. | [main.py](backend/main.py:913) | Read |
-| 38 | In the built desktop app, Memory, Agents, Files and System can't load: the backend doesn't allow `http://tauri.localhost`. | [main.py](backend/main.py:1228) | Backend side tested |
-| 39 | The desktop window has no title bar or drag area, so it can't be moved. | [tauri.conf.json](hud-frontend/src-tauri/tauri.conf.json:19) | Read |
-| 40 | "Open PowerShell" and "open cmd" report success, but no window appears. | [system_mcp.py](backend/mcp_client/custom_servers/system_mcp.py:325) | Tested |
-| 41 | "Mute" is a toggle, so muting twice turns the sound back on. | [system_mcp.py](backend/mcp_client/custom_servers/system_mcp.py:584) | Read |
-| 42 | "Close Chrome" closes the first window with "chrome" in its title, which may be another app. | [system_mcp.py](backend/mcp_client/custom_servers/system_mcp.py:1154) | Read |
-| 43 | If his online voice drops mid-sentence, the backup voice starts again from the beginning. | [tts_engine.py](backend/audio/tts_engine.py:242) | Read |
-| 44 | The wake chime stays silent after you interrupt him, until his next reply. | [tts_engine.py](backend/audio/tts_engine.py:319) | Read |
-| 45 | Watched sites with changing content (clocks, counters) raise a false alert on every check. | [research_engine.py](backend/brain/research_engine.py:730) | Read |
-| 46 | Google sign-in can block the Gmail and Calendar tools until you finish it. | [workspace_mcp.py](backend/mcp_client/custom_servers/workspace_mcp.py:97) | Read |
-| 47 | One malformed message from the HUD drops its connection. | [main.py](backend/main.py:931) | Tested |
-| 48 | Paths like `C:/Users/fadij/...` are written into the code, so JARVIS won't run on a teammate's laptop as is. | [mcp_servers.json](mcp_servers.json), [config.py](backend/config.py:129) | Read |
-| 49 | Running the tests overwrites your real Antigravity model list, which hides the "new model" announcement. | `backend/data/antigravity_known_models.json` | Seen, file restored |
 
 ## Already fixed by the HUD update
 
@@ -98,3 +53,57 @@ Each has a test in [test_everyday_fixes.py](tests/test_everyday_fixes.py).
 | 17 | An unplugged microphone was never picked up again. | It is checked every few seconds and reconnected. |
 | 18 | When every AI model failed, he said nothing. | He says so, and the step list is closed. |
 | 35 | One slow tool blocked all the others. | Tools run side by side. |
+
+## Fixed data bugs (19 to 25)
+
+Each has a test in [test_data_fixes.py](tests/test_data_fixes.py).
+
+| # | What was wrong | What happens now |
+|---|---|---|
+| 19 | Excel to CSV kept only 500 rows. | Every row is kept, and each further sheet gets its own CSV. |
+| 20 | "New session" deleted all history; "Clear memory." did nothing. | Both start a fresh conversation. History and facts are kept. |
+| 21 | Projects overwrote each other's facts. | Each project has its own. Updating one by voice leaves it in its project. |
+| 22 | File search stopped at 600 files and kept deleted ones. | All files are indexed, over several runs if there are many. Deleted files disappear from results. |
+| 23 | Reports written by agents came out empty. | Agents are told how to fill in a report. An empty report is an error. |
+| 24 | The report writer crashed or left tables out. | Tables, symbols and any title work in every format, and `report.pdf` gives a PDF. |
+| 25 | Converting overwrote existing files. | The new file is saved as "name (1)". This covers new reports and presentations too. |
+
+**Known limit:** PDF reports can't show Arabic, so JARVIS refuses and suggests Word instead.
+
+## Fixed Antigravity, agent and AI model bugs (26 to 34)
+
+Each has a test in [test_antigravity_and_model_fixes.py](tests/test_antigravity_and_model_fixes.py).
+
+| # | What was wrong | What happens now |
+|---|---|---|
+| 26 | A task given before the project was forgotten. | It is kept while you choose the project. |
+| 27 | An effort the model lacks became the lowest one. | He tells you which efforts that model has. |
+| 28 | He offered outdated model names. | Names come from Antigravity itself, or its last known list when it can't be reached. |
+| 29 | A restart left tasks on "Working" forever. | They are closed with a note to check the project. |
+| 30 | The coding agent fell back to JARVIS's own code. | It uses the named project or the one open in Antigravity, or reports that it found none. |
+| 31 | Optional settings were described to the AI as text. | They keep their real type. |
+| 32 | The instructions named a tool that doesn't exist. | Fixed, and a test checks every tool name. |
+| 33 | "Search my notes" had no file search. | Questions about your own files and past chats get it. |
+| 34 | A Gemini key alone didn't work. | Any one of the three keys is enough. |
+
+Bug 49 is fixed too: [conftest.py](tests/conftest.py) keeps the tests away from your real memories and Antigravity files.
+
+## Fixed speed, desktop app and smaller bugs (36 to 48)
+
+Each has a test in [test_small_fixes.py](tests/test_small_fixes.py).
+
+| # | What was wrong | What happens now |
+|---|---|---|
+| 36 | "Summarize today" and big file previews froze everything. | They run on the side. A damaged file gives a clear message. |
+| 37 | He could answer his own voice during long replies. | The real length of his speech is measured, so he ignores himself until he's done. |
+| 38 | Panels couldn't load in the built desktop app. | The backend accepts the desktop app. |
+| 39 | The desktop window couldn't be moved. | Drag it by the top edge. It also has Minimize and Hide buttons. |
+| 40 | PowerShell and cmd opened without a window. | They open in their own window, in your home folder. |
+| 41 | Muting twice turned the sound back on. | Mute and unmute set the real state, and volume is exact. |
+| 42 | "Close Chrome" could close another app. | An app's name only matches that app. If it isn't open, nothing closes. |
+| 43 | The backup voice started the reply again. | It carries on from the word where the first voice stopped. |
+| 44 | No chime after an interruption. | The chime plays. |
+| 45 | Clocks and counters on watched sites raised alerts. | Those are ignored, and so is anything that differs on every load. |
+| 46 | Google sign-in blocked the Gmail and Calendar tools. | Sign-in runs on the side. JARVIS asks you to finish it, then ask again. |
+| 47 | A malformed HUD message dropped the connection. | It is ignored. |
+| 48 | One laptop's folders were written into the code. | Folders are [found automatically](backend/paths.py) for whoever runs it. |

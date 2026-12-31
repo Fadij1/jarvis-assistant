@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import collections
 import contextlib
 import inspect
 import logging
 import re
 import subprocess
 import threading
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import numpy as np
@@ -162,6 +165,34 @@ class _StreamingMp3Player:
             self._proc = None
 
 
+# Edge's voice arrives as constant 48 kbit/s MP3, so its length follows from its size
+_EDGE_BYTES_PER_SEC = 6000.0
+
+
+@dataclass
+class _SpeechProgress:
+    """How much of a reply has been spoken so far, across the main and the backup voice."""
+
+    audio_bytes: int = 0
+    duration_sec: float = 0.0
+    word_count: int = 0
+    resume_at: int = 0  # position in the text after the last word that was fully sent
+    started_at: float | None = None
+
+    def add_audio(self, size: int, seconds: float) -> None:
+        if self.started_at is None:
+            self.started_at = time.monotonic()
+        self.audio_bytes += size
+        self.duration_sec += seconds
+
+    @property
+    def playback_left_sec(self) -> float:
+        """How long a listener that started with the first chunk still has to go."""
+        if self.started_at is None:
+            return 0.0
+        return max(0.0, self.duration_sec - (time.monotonic() - self.started_at))
+
+
 class JarvisTTSEngine:
     """Streams British English speech and word-level timing metadata to the HUD."""
 
@@ -183,11 +214,13 @@ class JarvisTTSEngine:
         self._kokoro: Any | None = None
         self._kokoro_lock = asyncio.Lock()
         self._cancel_event = asyncio.Event()
+        self._cancel_count = 0
         self._active_player: _StreamingMp3Player | None = None
 
     def cancel(self) -> None:
         """Abort any active TTS synthesis/streaming or local audio playback immediately."""
         self._cancel_event.set()
+        self._cancel_count += 1
         if self._active_player is not None:
             self._active_player.abort()
         try:
@@ -212,42 +245,42 @@ class JarvisTTSEngine:
             return {"provider": "none", "cancelled": False, "audio_bytes": 0, "word_count": 0}
 
         provider_used = self.settings.TTS_PRIMARY_PROVIDER
-        collected_audio = bytearray()
-        word_count = 0
+        progress = _SpeechProgress()
         cancelled = False
 
         try:
             if self.settings.TTS_PRIMARY_PROVIDER == "kokoro":
-                audio_len, word_count, cancelled = await self._stream_kokoro(
+                cancelled = await self._stream_kokoro(
                     clean_text,
                     ws_broadcast_fn,
-                    collected_audio,
+                    progress,
                     play_locally=play_locally,
                 )
                 provider_used = "kokoro"
             else:
                 try:
-                    audio_len, word_count, cancelled = await self._stream_edge_tts(
+                    cancelled = await self._stream_edge_tts(
                         clean_text,
                         ws_broadcast_fn,
-                        collected_audio,
+                        progress,
                         play_locally=play_locally,
                     )
                     provider_used = "edge-tts"
                 except Exception as exc:  # noqa: BLE001
                     if self._cancel_event.is_set():
                         cancelled = True
-                        audio_len = len(collected_audio)
                     else:
-                        logger.warning("edge-tts failed (%s); falling back to Kokoro-82M.", exc)
-                        collected_audio.clear()
-                        audio_len, word_count, cancelled = await self._stream_kokoro(
-                            clean_text,
-                            ws_broadcast_fn,
-                            collected_audio,
-                            play_locally=play_locally,
-                        )
-                        provider_used = "kokoro"
+                        # Carry on from where the first voice stopped instead of starting over
+                        rest = clean_text[progress.resume_at :].lstrip(" \t\n.,;:!?)\"'")
+                        logger.warning("edge-tts failed (%s); Kokoro-82M takes over from %r.", exc, rest[:40])
+                        if any(ch.isalnum() for ch in rest):
+                            cancelled = await self._stream_kokoro(
+                                rest,
+                                ws_broadcast_fn,
+                                progress,
+                                play_locally=play_locally,
+                            )
+                            provider_used = "kokoro"
         finally:
             await self._emit(
                 ws_broadcast_fn,
@@ -258,8 +291,10 @@ class JarvisTTSEngine:
         return {
             "provider": provider_used,
             "cancelled": cancelled,
-            "audio_bytes": audio_len,
-            "word_count": word_count,
+            "audio_bytes": progress.audio_bytes,
+            "word_count": progress.word_count,
+            "duration_sec": round(progress.duration_sec, 2),
+            "playback_left_sec": round(progress.playback_left_sec, 2),
         }
 
     async def synthesize_mp3_bytes(self, text: str) -> bytes:
@@ -314,9 +349,13 @@ class JarvisTTSEngine:
             segments.append(tone.astype(np.float32))
         return _pcm_f32_to_mp3(np.concatenate(segments), sample_rate)
 
-    def play_audio_locally(self, audio_bytes: bytes, input_format: str = "mp3") -> None:
+    def play_audio_locally(
+        self, audio_bytes: bytes, input_format: str = "mp3", *, cancel_count: int | None = None
+    ) -> None:
         """Play compressed audio bytes through the default speakers using sounddevice."""
-        if not audio_bytes or self._cancel_event.is_set():
+        # Only a cancel() after this sound was requested stops it, not the interruption that came before it
+        requested_at = self._cancel_count if cancel_count is None else cancel_count
+        if not audio_bytes or self._cancel_count != requested_at:
             return
         import sounddevice as sd
 
@@ -337,26 +376,30 @@ class JarvisTTSEngine:
             audio_bytes,
         )
         pcm = np.frombuffer(pcm_bytes, dtype=np.int16)
-        if pcm.size == 0 or self._cancel_event.is_set():
+        if pcm.size == 0 or self._cancel_count != requested_at:
             return
         sd.play(pcm, samplerate=24000, blocking=False)
         sd.wait()
 
     async def play_audio_locally_async(self, audio_bytes: bytes, input_format: str = "mp3") -> None:
         """Play audio locally without blocking the asyncio event loop."""
-        await asyncio.to_thread(self.play_audio_locally, audio_bytes, input_format)
+        await asyncio.to_thread(
+            self.play_audio_locally, audio_bytes, input_format, cancel_count=self._cancel_count
+        )
 
     async def _stream_edge_tts(
         self,
         text: str,
         ws_broadcast_fn: WsBroadcastFn,
-        collected_audio: bytearray,
+        progress: _SpeechProgress,
         *,
         play_locally: bool = False,
-    ) -> tuple[int, int, bool]:
+    ) -> bool:
+        """Speak `text` with Edge's online voice. Returns True if it was cancelled."""
         communicate = self._build_communicate(text)
-        word_count = 0
         cancelled = False
+        announced: collections.deque[tuple[float, int]] = collections.deque()  # (word ends at, position in text)
+        text_pos = 0
 
         player: _StreamingMp3Player | None = _StreamingMp3Player(24000) if play_locally else None
         if player is not None:
@@ -371,7 +414,9 @@ class JarvisTTSEngine:
                 chunk_type = chunk.get("type")
                 if chunk_type == "audio":
                     data: bytes = chunk["data"]
-                    collected_audio.extend(data)
+                    progress.add_audio(len(data), len(data) / _EDGE_BYTES_PER_SEC)
+                    while announced and announced[0][0] <= progress.duration_sec:
+                        progress.resume_at = announced.popleft()[1]
                     if player is not None:
                         await asyncio.to_thread(player.feed, data)
                     b64_audio = base64.b64encode(data).decode("ascii")
@@ -381,9 +426,13 @@ class JarvisTTSEngine:
                         {"audio_b64": b64_audio, "format": "mp3"},
                     )
                 elif chunk_type == "WordBoundary":
-                    word_count += 1
+                    progress.word_count += 1
                     offset_ms = round(float(chunk["offset"]) / 10000.0, 1)
                     duration_ms = round(float(chunk["duration"]) / 10000.0, 1)
+                    found = text.find(chunk["text"], text_pos)
+                    if found >= 0:
+                        text_pos = found + len(chunk["text"])
+                        announced.append(((offset_ms + duration_ms) / 1000.0, text_pos))
                     await self._emit(
                         ws_broadcast_fn,
                         "TTS_WORD_BOUNDARY",
@@ -401,7 +450,7 @@ class JarvisTTSEngine:
                     await asyncio.to_thread(player.finish)
                 self._active_player = None
 
-        return len(collected_audio), word_count, cancelled
+        return cancelled
 
     def _build_communicate(self, text: str) -> Any:
         if self._communicate_factory is not None:
@@ -442,10 +491,12 @@ class JarvisTTSEngine:
         self,
         text: str,
         ws_broadcast_fn: WsBroadcastFn,
-        collected_audio: bytearray,
+        progress: _SpeechProgress,
         *,
         play_locally: bool = False,
-    ) -> tuple[int, int, bool]:
+    ) -> bool:
+        """Speak `text` with the offline voice. Returns True if it was cancelled."""
+        already_spoken_ms = progress.duration_sec * 1000.0
         kokoro = await self._get_kokoro()
         stream: AsyncIterator[tuple[np.ndarray, int]] = kokoro.create_stream(
             text,
@@ -477,7 +528,7 @@ class JarvisTTSEngine:
 
             mp3_chunk = await asyncio.to_thread(_pcm_f32_to_mp3, f32, sample_rate)
             if mp3_chunk:
-                collected_audio.extend(mp3_chunk)
+                progress.add_audio(len(mp3_chunk), len(f32) / sample_rate)
                 b64_audio = base64.b64encode(mp3_chunk).decode("ascii")
                 await self._emit(
                     ws_broadcast_fn,
@@ -487,7 +538,6 @@ class JarvisTTSEngine:
             if play_task is not None:
                 await play_task
 
-        word_count = 0
         if not cancelled and pcm_segments:
             total_samples = sum(len(seg) for seg in pcm_segments)
             total_ms = (total_samples / sample_rate) * 1000.0
@@ -495,18 +545,18 @@ class JarvisTTSEngine:
             if words:
                 step_ms = total_ms / len(words)
                 for idx, word in enumerate(words):
-                    word_count += 1
+                    progress.word_count += 1
                     await self._emit(
                         ws_broadcast_fn,
                         "TTS_WORD_BOUNDARY",
                         {
                             "word": word,
-                            "offset_ms": round(idx * step_ms, 1),
+                            "offset_ms": round(already_spoken_ms + idx * step_ms, 1),
                             "duration_ms": round(step_ms, 1),
                         },
                     )
 
-        return len(collected_audio), word_count, cancelled
+        return cancelled
 
     async def _emit(
         self,

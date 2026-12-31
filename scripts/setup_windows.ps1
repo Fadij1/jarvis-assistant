@@ -134,9 +134,9 @@ if ($Wv2 -and $Wv2.pv) {
 # 6. Provision allowlisted workspace folders
 Write-Host "`n[6/6] Provisioning allowlisted workspace folders..." -ForegroundColor Yellow
 $AllowlistedFolders = @(
-    "C:\Users\fadij\Desktop\JarvisWorkspace",
-    "C:\Users\fadij\Desktop\Projects",
-    "C:\Users\fadij\Documents\JarvisNotes"
+    (Join-Path ([Environment]::GetFolderPath("Desktop")) "JarvisWorkspace"),
+    (Join-Path ([Environment]::GetFolderPath("Desktop")) "Projects"),
+    (Join-Path ([Environment]::GetFolderPath("MyDocuments")) "JarvisNotes")
 )
 if (-not $SkipFolderCreation) {
     foreach ($folder in $AllowlistedFolders) {

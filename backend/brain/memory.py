@@ -29,8 +29,24 @@ def _normalize_fact_key(raw_key: str) -> str:
 
 
 def _normalize_project_name(raw_project: str | None) -> str:
-    clean = re.sub(r"[^a-zA-Z0-9._-]+", "-", (raw_project or "").strip()).strip("-.")
-    return clean[:64] if clean else "global"
+    clean = re.sub(r"[^a-zA-Z0-9._-]+", "-", (raw_project or "").strip()).strip("-.")[:64]
+    return "global" if clean.lower() in ("", "global", "general") else clean
+
+
+def _fact_vector_id(key: str, project: str) -> str:
+    return f"fact:{key}" if project == "global" else f"fact:{project.lower()}/{key}"
+
+
+_USER_FACTS_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS user_facts (
+        key TEXT NOT NULL,
+        value TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT 'general',
+        project TEXT NOT NULL COLLATE NOCASE DEFAULT 'global',
+        updated_at REAL NOT NULL,
+        PRIMARY KEY (project, key)
+    );
+"""
 
 
 def _read_gemini_key() -> str:
@@ -97,22 +113,7 @@ class PersistentMemoryStore:
         with self._lock, self._conn:
             if db_path is not None:
                 self._conn.execute("PRAGMA journal_mode=WAL;")
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS user_facts (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL,
-                    category TEXT NOT NULL DEFAULT 'general',
-                    project TEXT NOT NULL DEFAULT 'global',
-                    updated_at REAL NOT NULL
-                );
-                """
-            )
-            # Non-destructive migration for existing user_facts tables without project column
-            cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(user_facts);").fetchall()}
-            if "project" not in cols:
-                self._conn.execute("ALTER TABLE user_facts ADD COLUMN project TEXT NOT NULL DEFAULT 'global';")
-
+            self._conn.execute(_USER_FACTS_SCHEMA)
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS conversation_turns (
@@ -158,7 +159,33 @@ class PersistentMemoryStore:
                 );
                 """
             )
+            self._conn.execute("CREATE TABLE IF NOT EXISTS memory_state (name TEXT PRIMARY KEY, value TEXT NOT NULL);")
             self._backfill_conversation_fts()
+        self._give_each_project_its_own_facts()
+
+    def _give_each_project_its_own_facts(self) -> None:
+        """Upgrade older databases, where a fact name could only exist once across all projects. Keeps every fact."""
+
+        def _columns() -> dict[str, int]:
+            return {r["name"]: int(r["pk"]) for r in self._conn.execute("PRAGMA table_info(user_facts);").fetchall()}
+
+        if _columns().get("project"):
+            return
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            cols = _columns()
+            if cols.get("project"):
+                return  # another JARVIS process upgraded it while we waited
+            project_expr = "project" if "project" in cols else "'global'"
+            self._conn.execute("ALTER TABLE user_facts RENAME TO user_facts_old;")
+            self._conn.execute(_USER_FACTS_SCHEMA)
+            self._conn.execute(
+                "INSERT INTO user_facts (key, value, category, project, updated_at) "
+                f"SELECT key, value, category, {project_expr}, updated_at FROM user_facts_old;"
+            )
+            self._conn.execute("DROP TABLE user_facts_old;")
+            # Project facts are looked up under a new id; they are embedded again on the next search
+            self._conn.execute("DELETE FROM memory_vectors WHERE item_type = 'fact' AND project <> 'global';")
 
     def _backfill_conversation_fts(self) -> None:
         indexed_cnt_row = self._conn.execute("SELECT COUNT(*) AS cnt FROM conversation_fts;").fetchone()
@@ -211,39 +238,57 @@ class PersistentMemoryStore:
         key: str,
         value: str,
         category: str = "general",
-        project: str = "global",
+        project: str | None = None,
         *,
         compute_embedding: bool = False,
     ) -> bool:
-        """Insert or update a durable user fact (scoped to global or a specific project)."""
+        """Insert or update a durable user fact (scoped to global or a specific project).
+
+        Without a project, a fact that already exists is updated where it is; a new one is global.
+        """
         norm_key = _normalize_fact_key(key)
         clean_val = str(value).strip()
         clean_cat = _normalize_fact_key(category or "general") or "general"
-        clean_proj = _normalize_project_name(project)
         if not norm_key or not clean_val:
             return False
+        if project and project.strip():
+            clean_proj = _normalize_project_name(project)
+        else:
+            clean_proj = self._find_fact_project(norm_key) or "global"
         now = round(time.time(), 3)
         with self._lock, self._conn:
             self._conn.execute(
                 """
                 INSERT INTO user_facts (key, value, category, project, updated_at)
                 VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET
+                ON CONFLICT(project, key) DO UPDATE SET
                     value = excluded.value,
                     category = excluded.category,
-                    project = excluded.project,
                     updated_at = excluded.updated_at;
                 """,
                 (norm_key, clean_val, clean_cat, clean_proj, now),
             )
+            # The old embedding describes the old value
+            self._conn.execute(
+                "DELETE FROM memory_vectors WHERE item_id = ?;", (_fact_vector_id(norm_key, clean_proj),)
+            )
         if compute_embedding:
             self._index_vector_if_possible(
-                f"fact:{norm_key}",
+                _fact_vector_id(norm_key, clean_proj),
                 "fact",
                 f"[{clean_proj}/{clean_cat}] {norm_key}: {clean_val}",
                 project=clean_proj,
             )
         return True
+
+    def _find_fact_project(self, norm_key: str) -> str | None:
+        """Where a fact named without its project lives: global first, else the only project that has it."""
+        with self._lock:
+            rows = self._conn.execute("SELECT project FROM user_facts WHERE key = ?;", (norm_key,)).fetchall()
+        projects = [str(r["project"]) for r in rows]
+        if "global" in projects:
+            return "global"
+        return projects[0] if len(projects) == 1 else None
 
     def upsert_facts(self, items: Sequence[Any]) -> int:
         """Persist a batch of fact dicts or objects with key/value/category/project attributes."""
@@ -253,24 +298,32 @@ class PersistentMemoryStore:
                 key = str(item.get("key", ""))
                 val = str(item.get("value", ""))
                 cat = str(item.get("category", "general"))
-                proj = str(item.get("project", "global"))
+                proj = str(item.get("project") or "")
             else:
                 key = str(getattr(item, "key", ""))
                 val = str(getattr(item, "value", ""))
                 cat = str(getattr(item, "category", "general"))
-                proj = str(getattr(item, "project", "global"))
+                proj = str(getattr(item, "project", None) or "")
             if self.upsert_fact(key, val, category=cat, project=proj):
                 count += 1
         return count
 
-    def delete_fact(self, key: str) -> bool:
-        """Remove a stored persistent fact by key. Returns True if a row was deleted."""
+    def delete_fact(self, key: str, project: str | None = None) -> bool:
+        """Remove one fact by key, "project/key", or key and project. Returns True if it was deleted.
+
+        A bare key that exists in several projects deletes nothing, because it isn't clear which one is meant.
+        """
+        if not (project and project.strip()) and "/" in key:
+            project, key = key.split("/", 1)
         norm_key = _normalize_fact_key(key)
         if not norm_key:
             return False
+        scope = _normalize_project_name(project) if project and project.strip() else self._find_fact_project(norm_key)
+        if scope is None:
+            return False
         with self._lock, self._conn:
-            cursor = self._conn.execute("DELETE FROM user_facts WHERE key = ?;", (norm_key,))
-            self._conn.execute("DELETE FROM memory_vectors WHERE item_id = ?;", (f"fact:{norm_key}",))
+            cursor = self._conn.execute("DELETE FROM user_facts WHERE key = ? AND project = ?;", (norm_key, scope))
+            self._conn.execute("DELETE FROM memory_vectors WHERE item_id = ?;", (_fact_vector_id(norm_key, scope),))
             return cursor.rowcount > 0
 
     def delete_facts(self, keys: Sequence[str]) -> int:
@@ -363,7 +416,25 @@ class PersistentMemoryStore:
                     (str(turn_id), user_text, assistant_text, source),
                 )
 
-    def get_recent_turns(self, limit: int = 20) -> list[dict[str, Any]]:
+    def start_new_conversation(self) -> None:
+        """Mark where a new conversation begins. Older turns stay saved and searchable."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO memory_state (name, value)
+                SELECT 'conversation_start_id', CAST(COALESCE(MAX(id), 0) AS TEXT) FROM conversation_turns;
+                """
+            )
+
+    def get_current_conversation(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Return up to `limit` recent turns, going back no further than the last start_new_conversation()."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM memory_state WHERE name = 'conversation_start_id';"
+            ).fetchone()
+        return self.get_recent_turns(limit, after_id=int(row["value"]) if row else 0)
+
+    def get_recent_turns(self, limit: int = 20, *, after_id: int = 0) -> list[dict[str, Any]]:
         """Return up to `limit` most recent turns in chronological order."""
         safe_limit = max(1, int(limit))
         with self._lock:
@@ -371,10 +442,11 @@ class PersistentMemoryStore:
                 """
                 SELECT user_text, assistant_text, source, timestamp
                 FROM conversation_turns
+                WHERE id > ?
                 ORDER BY id DESC
                 LIMIT ?;
                 """,
-                (safe_limit,),
+                (after_id, safe_limit),
             ).fetchall()
         return [
             {
@@ -440,7 +512,7 @@ class PersistentMemoryStore:
         facts = self.get_all_facts()
         embedded = 0
         for f in facts:
-            item_id = f"fact:{f['key']}"
+            item_id = _fact_vector_id(f["key"], f["project"])
             if item_id in existing_ids:
                 continue
             self._index_vector_if_possible(
@@ -487,7 +559,7 @@ class PersistentMemoryStore:
                 mode = "hybrid_gemini_embeddings"
             q_tokens = set(re.findall(r"[a-z0-9_]+", clean.lower()))
             for f in facts:
-                vec = vec_rows.get(f"fact:{f['key']}")
+                vec = vec_rows.get(_fact_vector_id(f["key"], f["project"]))
                 sim = _cosine_similarity(query_vec, vec) if vec else 0.0
                 text_tokens = set(
                     re.findall(r"[a-z0-9_]+", f"{f['key']} {f['value']} {f['category']} {f['project']}".lower())
@@ -678,7 +750,7 @@ class PersistentMemoryStore:
         return int(row["cnt"]) if row else 0
 
     def clear_turns(self) -> None:
-        """Delete short-term conversation_turns rows while preserving user_facts."""
+        """Permanently delete ALL saved conversations. To just start afresh, use start_new_conversation()."""
         with self._lock, self._conn:
             self._conn.execute("DELETE FROM conversation_turns;")
             self._conn.execute("DELETE FROM conversation_fts;")
@@ -749,19 +821,19 @@ class ConversationMemory:
         return messages
 
     def clear(self) -> None:
-        """Clear short-term sliding-window conversation history (preserves persistent user facts)."""
+        """Start a new conversation. Saved history and facts are kept."""
         self._turns.clear()
         if self.store is not None:
             try:
-                self.store.clear_turns()
+                self.store.start_new_conversation()
             except Exception as exc:  # noqa: BLE001
-                logger.debug("Failed clearing SQLite conversation turns: %s", exc)
+                logger.warning("Could not save where the new conversation starts: %s", exc)
         self._save()
 
     def _load(self) -> None:
         if self.store is not None:
             try:
-                for item in self.store.get_recent_turns(self.max_turns):
+                for item in self.store.get_current_conversation(self.max_turns):
                     self._turns.append(item)
                 if self._turns:
                     return

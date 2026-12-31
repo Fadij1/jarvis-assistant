@@ -9,8 +9,12 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from backend.config import REPO_ROOT, get_settings
-from backend.mcp_client.custom_servers.antigravity_mcp import _resolve_allowed_workspace
+from backend.config import REPO_ROOT, Settings, get_settings
+from backend.mcp_client.custom_servers.antigravity_mcp import (
+    _load_session,
+    _resolve_allowed_workspace,
+    discover_projects,
+)
 
 _IGNORED_SCAN_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist", "build", "target"}
 _DEV_SERVERS: dict[str, dict[str, Any]] = {}
@@ -43,6 +47,24 @@ def _is_secret_file(path: Path) -> bool:
     return path.suffix.lower() in _SECRET_SUFFIXES or _SECRET_NAME_RE.fullmatch(name) is not None
 
 
+def _find_project(workspace_path: str, cfg: Settings) -> Path | None:
+    """The named project, or the one open in Antigravity when none is named. Never guesses another one."""
+    wanted = (workspace_path or "").strip()
+    if not wanted:
+        session = _load_session(cfg)
+        wanted = str(session.get("workspace_path") or "").strip() if session.get("active") else ""
+    return _resolve_allowed_workspace(wanted, cfg)
+
+
+def _project_not_found(workspace_path: str, cfg: Settings) -> dict[str, Any]:
+    wanted = (workspace_path or "").strip()
+    return {
+        "status": "ERROR",
+        "error": f"There is no project called '{wanted}'." if wanted else "Say which project: pass workspace_path.",
+        "available_projects": [p["name"] for p in discover_projects(cfg)[:30]],
+    }
+
+
 def _scan_files(target: Path, max_files: int = 80) -> list[str]:
     files: list[str] = []
     for root, dirs, names in os.walk(target):
@@ -60,9 +82,9 @@ def _scan_files(target: Path, max_files: int = 80) -> list[str]:
 def code_map_repository(workspace_path: str = "", max_files: int = 80) -> dict[str, Any]:
     """Map an entire codebase: project structure, stack manifests, and file inventory."""
     cfg = get_settings()
-    target = _resolve_allowed_workspace(workspace_path or str(REPO_ROOT), cfg) or REPO_ROOT
-    if not target.is_dir():
-        return {"status": "ERROR", "error": f"Workspace '{workspace_path}' not found."}
+    target = _find_project(workspace_path, cfg)
+    if target is None:
+        return _project_not_found(workspace_path, cfg)
 
     files = _scan_files(target, max_files=max(20, min(200, int(max_files))))
     manifests: list[str] = [
@@ -116,9 +138,9 @@ async def code_explain_file(file_path: str, question: str = "") -> dict[str, Any
 def code_run_checks(workspace_path: str = "", command: str = "") -> dict[str, Any]:
     """Run a project's tests or typechecks. Leave command empty to detect them, or pass a package script like 'npm test'."""
     cfg = get_settings()
-    target = _resolve_allowed_workspace(workspace_path or str(REPO_ROOT), cfg) or REPO_ROOT
-    if not target.is_dir():
-        return {"status": "ERROR", "error": f"Workspace '{workspace_path}' not found."}
+    target = _find_project(workspace_path, cfg)
+    if target is None:
+        return _project_not_found(workspace_path, cfg)
 
     cmds: list[tuple[str, list[str], Path]] = []
     if command.strip():
@@ -175,9 +197,9 @@ async def git_repo_tool(
     from backend.brain.research_engine import llm_generate_with_fallback
 
     cfg = get_settings()
-    target = _resolve_allowed_workspace(workspace_path or str(REPO_ROOT), cfg) or REPO_ROOT
-    if not target.is_dir():
-        return {"status": "ERROR", "error": f"Workspace '{workspace_path}' not found."}
+    target = _find_project(workspace_path, cfg)
+    if target is None:
+        return _project_not_found(workspace_path, cfg)
     act = (action or "status").strip().lower()
 
     def _git(*args: str) -> subprocess.CompletedProcess[str]:
@@ -219,15 +241,17 @@ def dev_server_manage(action: str, workspace_path: str = "", command: str = "", 
     """Start, stop, or inspect local dev servers (actions: status, start, stop). command must be a package script like 'npm run dev'."""
     act = (action or "status").strip().lower()
     cfg = get_settings()
-    target = _resolve_allowed_workspace(workspace_path or str(REPO_ROOT), cfg) or REPO_ROOT
-    key = str(target)
-
     if act == "status":
         out = []
         for k, entry in list(_DEV_SERVERS.items()):
             proc = entry["proc"]
             out.append({"workspace": k, "running": proc.poll() is None, "pid": proc.pid, "port": entry["port"]})
         return {"status": "SUCCESS", "servers": out}
+
+    target = _find_project(workspace_path, cfg)
+    if target is None:
+        return _project_not_found(workspace_path, cfg)
+    key = str(target)
 
     if act == "stop":
         entry = _DEV_SERVERS.pop(key, None)

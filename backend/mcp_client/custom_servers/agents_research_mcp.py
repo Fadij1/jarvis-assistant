@@ -164,7 +164,7 @@ async def research_create_report(
     output_path: str,
     title: str,
     topic: str,
-    format: str = "docx",
+    format: str = "",
     save_to_kb: bool = True,
 ) -> dict[str, Any]:
     """Research a topic autonomously and generate a formatted report (.docx, .pdf, or .md) with inline citations and References."""

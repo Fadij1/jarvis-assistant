@@ -10,7 +10,17 @@ from typing import Annotated, Any
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+from backend.paths import (
+    ANTIGRAVITY_CLI_EXE,
+    ANTIGRAVITY_DATA_DIR,
+    ANTIGRAVITY_IDE_CMD,
+    DEFAULT_ALLOWLISTED_FOLDERS,
+    DESKTOP_DIR,
+    PROJECTS_DIR,
+    REPO_ROOT,
+    WORKSPACE_DIR,
+)
+
 DEFAULT_ENV_FILE = REPO_ROOT / ".env"
 
 _PLACEHOLDER_PREFIXES = ("your_",)
@@ -127,11 +137,7 @@ class Settings(BaseSettings):
 
     # Safety Gate & Allowlisted Paths
     ALLOWLISTED_FOLDERS: Annotated[list[Path], NoDecode] = Field(
-        default_factory=lambda: [
-            Path("C:/Users/fadij/Desktop/JarvisWorkspace"),
-            Path("C:/Users/fadij/Desktop/Projects"),
-            Path("C:/Users/fadij/Documents/JarvisNotes"),
-        ]
+        default_factory=lambda: list(DEFAULT_ALLOWLISTED_FOLDERS)
     )
     HIGH_RISK_TOOLS: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: list(BUILTIN_HIGH_RISK_TOOLS)
@@ -151,36 +157,28 @@ class Settings(BaseSettings):
     MEMORY_DB_PATH: Path = REPO_ROOT / "backend" / "data" / "jarvis_memory.db"
 
     # Google Antigravity IDE & CLI (agy)
-    ANTIGRAVITY_BIN_PATH: Path = Path(
-        "C:/Users/fadij/AppData/Local/Programs/Antigravity IDE/bin/antigravity-ide.cmd"
-    )
-    ANTIGRAVITY_CLI_PATH: Path = Path("C:/Users/fadij/AppData/Local/agy/bin/agy.exe")
+    ANTIGRAVITY_BIN_PATH: Path = ANTIGRAVITY_IDE_CMD
+    ANTIGRAVITY_CLI_PATH: Path = ANTIGRAVITY_CLI_EXE
 
     # Desktop Browsers (optional explicit executable overrides)
     EDGE_BIN_PATH: Path | None = None
     CHROME_BIN_PATH: Path | None = None
-    ANTIGRAVITY_LOG_DIR: Path = Path("C:/Users/fadij/AppData/Roaming/Antigravity IDE/logs")
-    ANTIGRAVITY_STATE_DB_PATH: Path = Path(
-        "C:/Users/fadij/AppData/Roaming/Antigravity IDE/User/globalStorage/state.vscdb"
-    )
+    ANTIGRAVITY_LOG_DIR: Path = ANTIGRAVITY_DATA_DIR / "logs"
+    ANTIGRAVITY_STATE_DB_PATH: Path = ANTIGRAVITY_DATA_DIR / "User" / "globalStorage" / "state.vscdb"
     ANTIGRAVITY_PROJECT_ROOTS: Annotated[list[Path], NoDecode] = Field(
-        default_factory=lambda: [
-            Path("C:/Users/fadij/Desktop/Projects"),
-            Path("C:/Users/fadij/Desktop/JarvisWorkspace"),
-            Path("C:/Users/fadij/Desktop"),
-        ]
+        default_factory=lambda: [PROJECTS_DIR, WORKSPACE_DIR, DESKTOP_DIR]
     )
-    ANTIGRAVITY_NEW_PROJECT_ROOT: Path = Path("C:/Users/fadij/Desktop/Projects")
+    ANTIGRAVITY_NEW_PROJECT_ROOT: Path = PROJECTS_DIR
     ANTIGRAVITY_KNOWN_MODELS_PATH: Path = (
         REPO_ROOT / "backend" / "data" / "antigravity_known_models.json"
     )
     ANTIGRAVITY_TASKS_PATH: Path = REPO_ROOT / "backend" / "data" / "antigravity_tasks.json"
     ANTIGRAVITY_DEFAULT_GEMINI_MODELS: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: [
-            "Gemini 4 Argon",
-            "Gemini 4 Hydrogen",
             "Gemini 4 Neon",
-            "Gemini 3.8 Flash",
+            "Gemini 4 Carbon",
+            "Gemini Helium",
+            "Gemini 4 Hydrogen",
         ]
     )
 

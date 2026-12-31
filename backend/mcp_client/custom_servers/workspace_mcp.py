@@ -6,6 +6,7 @@ import base64
 import datetime as dt
 import os
 import sys
+import threading
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
@@ -16,9 +17,14 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from backend.mcp_client.custom_servers._stdio import run_stdio_server  # noqa: E402
+from backend.mcp_client.custom_servers._stdio import background_tool, run_stdio_server  # noqa: E402
 
 mcp = FastMCP("google-workspace")
+_background_tool = background_tool(mcp)
+
+_SIGN_IN_LIMIT_SEC = 300
+_SIGN_IN_LOCK = threading.Lock()
+_sign_in: dict[str, Any] = {"thread": None, "error": ""}
 
 _SCOPES = [
     "https://www.googleapis.com/auth/gmail.readonly",
@@ -92,17 +98,29 @@ def _get_google_credentials() -> tuple[Any | None, str | None]:
             f"Google OAuth client file missing at {creds_path}. Download Desktop OAuth JSON from Google Cloud Console to enable Gmail & Calendar.",
         )
 
-    try:
-        flow = InstalledAppFlow.from_client_secrets_file(str(creds_path), _SCOPES)
-        creds = flow.run_local_server(port=0)
-        token_path.parent.mkdir(parents=True, exist_ok=True)
-        token_path.write_text(creds.to_json(), encoding="utf-8")
-        return creds, None
-    except Exception as exc:  # noqa: BLE001
-        return None, f"Google OAuth authorization failed: {exc}"
+    def _wait_for_sign_in() -> None:
+        try:
+            flow = InstalledAppFlow.from_client_secrets_file(str(creds_path), _SCOPES)
+            new_creds = flow.run_local_server(port=0, timeout_seconds=_SIGN_IN_LIMIT_SEC)
+            token_path.parent.mkdir(parents=True, exist_ok=True)
+            token_path.write_text(new_creds.to_json(), encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001
+            _sign_in["error"] = str(exc) or type(exc).__name__
+
+    # Signing in can take minutes, so it happens on the side while the tools stay available
+    with _SIGN_IN_LOCK:
+        thread = _sign_in["thread"]
+        if thread is not None and thread.is_alive():
+            return None, "Google sign-in is still open in the browser. Ask the user to finish it, then ask again."
+        last_error, _sign_in["error"] = _sign_in["error"], ""
+        thread = threading.Thread(target=_wait_for_sign_in, name="google-sign-in", daemon=True)
+        _sign_in["thread"] = thread
+        thread.start()
+    failed = f" The last try didn't work: {last_error}." if last_error else ""
+    return None, f"A Google sign-in page just opened in the browser. Ask the user to sign in there, then ask again.{failed}"
 
 
-@mcp.tool()
+@_background_tool
 def summarize_unread_emails(max_results: int = 8) -> dict[str, Any]:
     """Fetch recent unread Gmail messages (sender, subject, date, and snippet)."""
     creds, err = _get_google_credentials()
@@ -148,7 +166,7 @@ def summarize_unread_emails(max_results: int = 8) -> dict[str, Any]:
         return {"status": "ERROR", "error": str(exc)}
 
 
-@mcp.tool()
+@_background_tool
 def create_gmail_draft(to: str, subject: str, body: str) -> dict[str, Any]:
     """Create a Gmail draft email without sending it."""
     creds, err = _get_google_credentials()
@@ -175,7 +193,7 @@ def create_gmail_draft(to: str, subject: str, body: str) -> dict[str, Any]:
         return {"status": "ERROR", "error": str(exc)}
 
 
-@mcp.tool()
+@_background_tool
 def send_email(to: str, subject: str, body: str) -> dict[str, Any]:
     """Send an email via Gmail (high-risk tool gated by PreExecutionSafetyGate)."""
     creds, err = _get_google_credentials()
@@ -202,7 +220,7 @@ def send_email(to: str, subject: str, body: str) -> dict[str, Any]:
         return {"status": "ERROR", "error": str(exc)}
 
 
-@mcp.tool()
+@_background_tool
 def list_upcoming_calendar_events(max_results: int = 10, days_ahead: int = 7) -> dict[str, Any]:
     """List upcoming Google Calendar events for the next `days_ahead` days."""
     creds, err = _get_google_credentials()
@@ -245,7 +263,7 @@ def list_upcoming_calendar_events(max_results: int = 10, days_ahead: int = 7) ->
         return {"status": "ERROR", "error": str(exc)}
 
 
-@mcp.tool()
+@_background_tool
 def create_calendar_event(
     summary: str,
     start_iso: str,

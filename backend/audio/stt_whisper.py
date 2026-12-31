@@ -57,13 +57,13 @@ _register_cuda_dll_dirs()
 _ensure_single_gpu_visible()
 
 BILINGUAL_INITIAL_PROMPT = (
-    "Jarvis, يا جارفيس, low effort, medium effort, high effort, Gemini 4 Argon, Gemini 4 Hydrogen, "
-    "Gemini 4 Neon, Gemini 3.8 Flash, Antigravity, قولي الـ GPU usage والـ CPU usage, الساعة كام دلوقتي, "
+    "Jarvis, يا جارفيس, low effort, medium effort, extra high effort, Gemini Neon, Gemini Carbon, "
+    "Gemini Helium, Gemini Hydrogen, Antigravity, قولي الـ GPU usage والـ CPU usage, الساعة كام دلوقتي, "
     "افتح الـ Chrome browser, اعمل مشروع جديد, iOS Calculator, Light Mode, Dark Mode, Python, FastAPI, Next.js."
 )
 
 CODE_SWITCH_HOTWORDS = (
-    "Jarvis, Antigravity, Gemini, Argon, Hydrogen, Neon, 3.8 Flash, low effort, medium effort, "
+    "Jarvis, Antigravity, Gemini, Neon, Carbon, Helium, Hydrogen, low effort, medium effort, "
     "high effort, GPU, CPU, VRAM, RAM, memory, Chrome, Edge, Spotify, workspace, folder, file, "
     "terminal, browser, Gmail, calendar, Calculator, Light Mode, Dark Mode, Windows"
 )

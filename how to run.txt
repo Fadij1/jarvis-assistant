@@ -1,9 +1,9 @@
 Terminal 1: backend
-cd C:\Users\fadij\Desktop\jarvis-assistant
+cd <your jarvis-assistant folder>
 .\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8765
 
 Terminal 2: frontend
-cd C:\Users\fadij\Desktop\jarvis-assistant\hud-frontend
+cd <your jarvis-assistant folder>\hud-frontend
 npm run dev 
 
 or 
